@@ -49,6 +49,19 @@ export function buildRemoteUrl(roomCode: string): string {
   return url.toString();
 }
 
+export function buildP2PTransferUrl(code: string): string {
+  if (typeof window === 'undefined') return `?receive=${code}`;
+  const url = new URL(window.location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('receive', normalizeRoomCode(code));
+  return url.toString();
+}
+
+function transferCodeToPeerId(code: string): string {
+  return `flowprompt-tx-${normalizeRoomCode(code).toLowerCase()}`;
+}
+
 export interface RemoteHostCallbacks {
   onStatusChange: (
     status: RemoteConnectionStatus,
@@ -214,7 +227,8 @@ export interface RemoteClientCallbacks {
 
 /**
  * Runs on the Phone / Director Remote device.
- * Connects to a Prompter Host via its 6-character room code.
+ * Connects to a Prompter Host via its 6-character room code,
+ * with automatic exponential-backoff reconnection and tab-resume recovery.
  */
 export class RemoteClientSession {
   readonly roomCode: string;
@@ -222,11 +236,75 @@ export class RemoteClientSession {
   private conn: DataConnection | null = null;
   private callbacks: RemoteClientCallbacks;
   private destroyed = false;
+  private retryTimer: number | null = null;
+  private retryCount = 0;
+  private isConnected = false;
+  private onVisChangeBound: () => void;
 
   constructor(roomCode: string, callbacks: RemoteClientCallbacks) {
     this.roomCode = normalizeRoomCode(roomCode);
     this.callbacks = callbacks;
+    this.onVisChangeBound = () => {
+      if (document.visibilityState === 'visible' && !this.destroyed && !this.isConnected) {
+        this.retryCount = 0;
+        this.reconnectNow();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisChangeBound);
+    }
     this.connect();
+  }
+
+  reconnectNow(): void {
+    if (this.destroyed) return;
+    this.clearRetryTimer();
+    this.teardownPeer();
+    this.connect();
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      window.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleReconnect(reason: string): void {
+    if (this.destroyed) return;
+    this.isConnected = false;
+    this.clearRetryTimer();
+    const delayMs = Math.min(8000, 1500 * Math.pow(1.5, this.retryCount));
+    this.retryCount += 1;
+    this.callbacks.onStatusChange(
+      'connecting',
+      `${reason}（${Math.round(delayMs / 1000)} 秒後自動重連…）`
+    );
+    this.retryTimer = window.setTimeout(() => {
+      if (!this.destroyed) {
+        this.teardownPeer();
+        this.connect();
+      }
+    }, delayMs);
+  }
+
+  private teardownPeer(): void {
+    if (this.conn) {
+      try {
+        this.conn.close();
+      } catch {
+        // Ignore
+      }
+      this.conn = null;
+    }
+    if (this.peer) {
+      try {
+        this.peer.destroy();
+      } catch {
+        // Ignore
+      }
+      this.peer = null;
+    }
   }
 
   private connect(): void {
@@ -248,6 +326,9 @@ export class RemoteClientSession {
 
       conn.on('open', () => {
         if (this.destroyed) return;
+        this.isConnected = true;
+        this.retryCount = 0;
+        this.clearRetryTimer();
         this.callbacks.onStatusChange('connected', '已連線至提詞機');
         this.sendCommand({ type: 'request-state' });
       });
@@ -262,25 +343,30 @@ export class RemoteClientSession {
 
       conn.on('close', () => {
         if (this.destroyed) return;
-        this.callbacks.onStatusChange('error', '提詞機已斷線或關閉遙控，請點「重新連線」。');
+        this.scheduleReconnect('連線中斷');
       });
 
       conn.on('error', () => {
         if (this.destroyed) return;
-        this.callbacks.onStatusChange('error', '連線中斷，請確認提詞機畫面保持開啟後重試。');
+        this.scheduleReconnect('通道異常');
       });
+    });
+
+    peer.on('disconnected', () => {
+      if (this.destroyed) return;
+      if (!this.isConnected) {
+        this.scheduleReconnect('信令伺服器斷線');
+      }
     });
 
     peer.on('error', (err) => {
       if (this.destroyed) return;
       const errType = (err as { type?: string })?.type ?? 'unknown';
-      const friendly =
-        errType === 'peer-unavailable'
-          ? `找不到配對碼 ${this.roomCode}，請確認 iPad 端已開啟「手機遙控」。`
-          : errType === 'network' || errType === 'server-error'
-          ? '網路連線異常，請確認手機網路後重試。'
-          : `無法連線至提詞機 (${errType})`;
-      this.callbacks.onStatusChange('error', friendly);
+      if (errType === 'peer-unavailable') {
+        this.scheduleReconnect(`等待提詞機 ${this.roomCode} 上線`);
+      } else {
+        this.scheduleReconnect('網路暫時中斷');
+      }
     });
   }
 
@@ -297,21 +383,111 @@ export class RemoteClientSession {
 
   destroy(): void {
     this.destroyed = true;
-    if (this.conn) {
-      try {
-        this.conn.close();
-      } catch {
-        // Ignore
-      }
-      this.conn = null;
+    this.isConnected = false;
+    this.clearRetryTimer();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisChangeBound);
     }
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // Ignore
-      }
-      this.peer = null;
-    }
+    this.teardownPeer();
   }
+}
+
+export interface P2PScriptPayload {
+  title: string;
+  content: string;
+}
+
+/**
+ * Lightweight WebRTC one-way sender for transferring arbitrarily long scripts
+ * via a tiny scannable QR code (?receive=CODE), bypassing URL length limits.
+ */
+export class ScriptTransferSender {
+  readonly code: string;
+  private peer: Peer | null = null;
+  private destroyed = false;
+
+  constructor(
+    payload: P2PScriptPayload,
+    onStatus: (status: 'ready' | 'sent' | 'error', message: string) => void
+  ) {
+    this.code = generateRoomCode();
+    const peer = new Peer(transferCodeToPeerId(this.code), {
+      config: ICE_CONFIG,
+      debug: 0,
+    });
+    this.peer = peer;
+
+    peer.on('open', () => {
+      if (!this.destroyed) {
+        onStatus('ready', '等待 iPad 掃描接收（支援任意長度長稿）…');
+      }
+    });
+
+    peer.on('connection', (conn) => {
+      conn.on('open', () => {
+        if (this.destroyed) return;
+        conn.send({ kind: 'script-transfer', payload });
+        onStatus('sent', '已透過 P2P 成功傳送完整講稿到 iPad！');
+      });
+    });
+
+    peer.on('error', () => {
+      if (!this.destroyed) {
+        onStatus('error', 'P2P 直傳通道建立失敗，建議改用下方「複製講稿連結」。');
+      }
+    });
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    try {
+      this.peer?.destroy();
+    } catch {
+      // Ignore
+    }
+    this.peer = null;
+  }
+}
+
+/**
+ * Receives a script sent by ScriptTransferSender via `?receive=CODE`.
+ */
+export function receiveScriptViaP2P(
+  code: string,
+  timeoutMs = 15000
+): Promise<P2PScriptPayload | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const peer = new Peer({ config: ICE_CONFIG, debug: 0 });
+
+    const finish = (result: P2PScriptPayload | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      try {
+        peer.destroy();
+      } catch {
+        // Ignore
+      }
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => finish(null), timeoutMs);
+
+    peer.on('open', () => {
+      const conn = peer.connect(transferCodeToPeerId(code), { reliable: true });
+      conn.on('data', (raw) => {
+        const msg = raw as { kind?: string; payload?: P2PScriptPayload } | undefined;
+        if (msg?.kind === 'script-transfer' && msg.payload && typeof msg.payload.content === 'string') {
+          finish({
+            title: msg.payload.title || '匯入的講稿',
+            content: msg.payload.content,
+          });
+        }
+      });
+      conn.on('error', () => finish(null));
+    });
+
+    peer.on('error', () => finish(null));
+  });
 }

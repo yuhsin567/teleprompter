@@ -29,8 +29,16 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onRefreshDevices,
 }) => {
   const settings = useTeleprompterStore((s) => s.settings);
+  const activeDeviceProfile = useTeleprompterStore((s) => s.activeDeviceProfile);
   const updateSettings = useTeleprompterStore((s) => s.updateSettings);
   const resetSettings = useTeleprompterStore((s) => s.resetSettings);
+
+  const deviceLabel =
+    activeDeviceProfile === 'mobile'
+      ? '手機'
+      : activeDeviceProfile === 'tablet'
+      ? '平板 / iPad'
+      : '電腦';
 
   if (!open) return null;
 
@@ -181,13 +189,38 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 ))}
               </div>
             </div>
+
+            <div>
+              <div className="mb-1 flex justify-between text-xs">
+                <span className="text-slate-300">抗環境噪音門檻（過濾冷氣／底噪）</span>
+                <span className="font-mono-num text-cyan-300">
+                  {settings.micNoiseGate === 0
+                    ? '關閉'
+                    : `${Math.round(settings.micNoiseGate * 100)}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.4}
+                step={0.02}
+                value={settings.micNoiseGate}
+                onChange={(e) => updateSettings({ micNoiseGate: Number(e.target.value) })}
+                className="w-full accent-cyan-400"
+              />
+            </div>
           </section>
 
           {/* Section: Display & Layout */}
           <section className="space-y-4 border-t border-white/10 pt-5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
-              版面與閱讀視角
-            </h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
+                版面與閱讀視角
+              </h3>
+              <span className="rounded bg-white/5 px-2 py-0.5 text-[10px] text-slate-300 ring-1 ring-white/10">
+                獨立記憶：{deviceLabel}
+              </span>
+            </div>
 
             <div>
               <div className="mb-1 flex justify-between text-xs">
@@ -252,6 +285,28 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 value={settings.guideLinePosition}
                 onChange={(e) =>
                   updateSettings({ guideLinePosition: Number(e.target.value) })
+                }
+                className="w-full accent-cyan-400"
+              />
+            </div>
+
+            <div>
+              <div className="mb-1 flex justify-between text-xs">
+                <span className="text-slate-300">語音跟隨視線提前量（超前捲動）</span>
+                <span className="font-mono-num text-cyan-300">
+                  {settings.scrollLeadLines === 0
+                    ? '關閉'
+                    : `超前 ${settings.scrollLeadLines.toFixed(1)} 行`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={2.5}
+                step={0.5}
+                value={settings.scrollLeadLines}
+                onChange={(e) =>
+                  updateSettings({ scrollLeadLines: Number(e.target.value) })
                 }
                 className="w-full accent-cyan-400"
               />
@@ -378,6 +433,26 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
             <div className="pt-1">
               <div className="mb-1 flex justify-between text-xs">
+                <span className="text-slate-300">目標語速基準（即時語速錶參考）</span>
+                <span className="font-mono-num text-cyan-300">
+                  {settings.wordsPerMinute} 字/分
+                </span>
+              </div>
+              <input
+                type="range"
+                min={120}
+                max={340}
+                step={10}
+                value={settings.wordsPerMinute}
+                onChange={(e) =>
+                  updateSettings({ wordsPerMinute: Number(e.target.value) })
+                }
+                className="w-full accent-cyan-400"
+              />
+            </div>
+
+            <div className="pt-1">
+              <div className="mb-1 flex justify-between text-xs">
                 <span className="text-slate-300">定速模式捲動速度</span>
                 <span className="font-mono-num text-cyan-300">
                   {settings.autoScrollSpeed} px/s
@@ -420,8 +495,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <span className="font-mono-num text-cyan-300">[ / ]</span>
               </div>
               <div className="flex justify-between">
-                <span>鏡像 · 全螢幕 · 歸零</span>
-                <span className="font-mono-num text-cyan-300">M · F · R</span>
+                <span>鏡像 · 全螢幕 · 純淨模式 · 歸零</span>
+                <span className="font-mono-num text-cyan-300">M · F · H · R</span>
               </div>
             </div>
           </section>

@@ -5,6 +5,7 @@ import { ScriptEditor } from './components/ScriptEditor';
 import { PrompterView } from './components/PrompterView';
 import { RemoteControllerView } from './components/RemoteControllerView';
 import { parseScriptFromHash } from './services/scriptShare';
+import { receiveScriptViaP2P } from './services/remoteSync';
 import { useTeleprompterStore } from './store/useTeleprompterStore';
 
 function getInitialRemoteCode(): { active: boolean; code: string } {
@@ -23,13 +24,20 @@ export const App: React.FC = () => {
   const [importToast, setImportToast] = useState('');
 
   const createScript = useTeleprompterStore((s) => s.createScript);
+  const syncDeviceProfile = useTeleprompterStore((s) => s.syncDeviceProfile);
 
-  // Automatically import scripts shared via QR code / #import=... link
+  // Sync per-device layout profile (mobile / tablet / desktop) on viewport resize
+  useEffect(() => {
+    const onResize = () => syncDeviceProfile();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [syncDeviceProfile]);
+
+  // Automatically import scripts shared via QR code (#import=...) OR WebRTC P2P (?receive=...)
   useEffect(() => {
     const checkHashImport = async () => {
       if (!window.location.hash.startsWith('#import=')) return;
       const decoded = await parseScriptFromHash(window.location.hash);
-      // Clean URL hash regardless of result so refresh doesn't re-import
       window.history.replaceState(
         null,
         '',
@@ -43,7 +51,28 @@ export const App: React.FC = () => {
       }
     };
 
+    const checkP2PReceive = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get('receive');
+      if (!code) return;
+      params.delete('receive');
+      const nextSearch = params.toString() ? `?${params.toString()}` : '';
+      window.history.replaceState(null, '', window.location.pathname + nextSearch + window.location.hash);
+
+      setImportToast('正在透過 P2P 接收完整講稿…');
+      const payload = await receiveScriptViaP2P(code);
+      if (payload) {
+        createScript(payload.title, payload.content);
+        setRemoteMode(false);
+        setImportToast(`已接收完整長稿：《${payload.title}》`);
+      } else {
+        setImportToast('接收講稿逾時，請確認傳送端 QR 視窗仍保持開啟');
+      }
+      window.setTimeout(() => setImportToast(''), 4500);
+    };
+
     void checkHashImport();
+    void checkP2PReceive();
     window.addEventListener('hashchange', checkHashImport);
     return () => window.removeEventListener('hashchange', checkHashImport);
   }, [createScript]);

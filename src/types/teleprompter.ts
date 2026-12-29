@@ -8,6 +8,14 @@ export type PrompterTheme = 'obsidian' | 'pure-black' | 'contrast-yellow';
 
 export type SpeechEngine = 'browser' | 'deepgram';
 
+export type DeviceProfileKey = 'mobile' | 'tablet' | 'desktop';
+
+export interface DeviceLayoutProfile {
+  fontSize: number;
+  contentWidth: number;
+  lineHeight: number;
+}
+
 export interface ScriptDocument {
   id: string;
   title: string;
@@ -31,7 +39,9 @@ export interface PrompterSettings {
   showLiveTranscript: boolean;
   showReadingGuide: boolean;
   dimReadText: boolean;
-  wordsPerMinute: number; // for duration estimation (chars/min for Chinese)
+  wordsPerMinute: number; // for duration estimation & pace meter target (chars/min)
+  scrollLeadLines: number; // 0 - 2.5 lines ahead of current spoken word
+  micNoiseGate: number; // 0 - 0.4 minimum mic level gate to ignore ambient noise
   countdownSeconds: number; // 0, 3, or 5 seconds before starting
   speechEngine: SpeechEngine;
   deepgramApiKey: string;

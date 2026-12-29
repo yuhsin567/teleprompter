@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, QrCode, Smartphone, X } from 'lucide-react';
+import { Check, Copy, QrCode, Radio, Wifi, X } from 'lucide-react';
 import { buildScriptShareUrl } from '../services/scriptShare';
+import { buildP2PTransferUrl, ScriptTransferSender } from '../services/remoteSync';
 
 interface ShareScriptModalProps {
   open: boolean;
@@ -10,7 +11,7 @@ interface ShareScriptModalProps {
   content: string;
 }
 
-const MAX_QR_URL_LENGTH = 2200;
+const MAX_STATIC_QR_URL_LENGTH = 2200;
 
 export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
   open,
@@ -18,25 +19,53 @@ export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
   title,
   content,
 }) => {
+  const [transferMode, setTransferMode] = useState<'static' | 'p2p'>('static');
   const [shareUrl, setShareUrl] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
-  const [tooLongForQr, setTooLongForQr] = useState(false);
+  const [p2pStatus, setP2pStatus] = useState('');
+  const [p2pSent, setP2pSent] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     let active = true;
+    let sender: ScriptTransferSender | null = null;
     setQrDataUrl('');
-    setTooLongForQr(false);
+    setP2pStatus('');
+    setP2pSent(false);
+
+    const startP2P = () => {
+      if (!active) return;
+      setTransferMode('p2p');
+      sender = new ScriptTransferSender({ title, content }, (status, msg) => {
+        if (!active) return;
+        setP2pStatus(msg);
+        if (status === 'sent') setP2pSent(true);
+      });
+      const url = buildP2PTransferUrl(sender.code);
+      setShareUrl(url);
+      QRCode.toDataURL(url, {
+        width: 240,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+        color: { dark: '#080a0f', light: '#ffffff' },
+      })
+        .then((img) => {
+          if (active) setQrDataUrl(img);
+        })
+        .catch(() => {});
+    };
 
     buildScriptShareUrl({ title, content })
       .then(async (url) => {
         if (!active) return;
-        setShareUrl(url);
-        if (url.length > MAX_QR_URL_LENGTH) {
-          setTooLongForQr(true);
+        if (url.length > MAX_STATIC_QR_URL_LENGTH) {
+          // Automatically switch to WebRTC P2P QR transfer for arbitrarily long scripts
+          startP2P();
           return;
         }
+        setTransferMode('static');
+        setShareUrl(url);
         try {
           const dataUrl = await QRCode.toDataURL(url, {
             width: 240,
@@ -46,15 +75,16 @@ export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
           });
           if (active) setQrDataUrl(dataUrl);
         } catch {
-          if (active) setTooLongForQr(true);
+          startP2P();
         }
       })
       .catch(() => {
-        if (active) setTooLongForQr(true);
+        startP2P();
       });
 
     return () => {
       active = false;
+      sender?.destroy();
     };
   }, [open, title, content]);
 
@@ -77,12 +107,18 @@ export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
         <div className="flex items-center justify-between border-b border-white/10 pb-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30">
-              <QrCode className="h-5 w-5" />
+              {transferMode === 'p2p' ? (
+                <Radio className="h-5 w-5" />
+              ) : (
+                <QrCode className="h-5 w-5" />
+              )}
             </div>
             <div>
               <h2 className="text-base font-bold text-white">傳送講稿到 iPad</h2>
               <p className="text-xs text-slate-400">
-                純前端壓縮打包，免帳號登入即可直接匯入
+                {transferMode === 'p2p'
+                  ? '長稿自動啟用 WebRTC 直傳通道（不限字數）'
+                  : '純前端壓縮打包，跨網路掃碼即可直接匯入'}
               </p>
             </div>
           </div>
@@ -100,15 +136,20 @@ export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
             《{title || '未命名講稿'}》
           </div>
 
-          {tooLongForQr ? (
-            <div className="flex flex-col items-center gap-2 rounded-xl bg-amber-500/10 p-4 text-xs text-amber-200 ring-1 ring-amber-400/30">
-              <Smartphone className="h-6 w-6 text-amber-300" />
-              <p>這份講稿字數較多，超過單一 QR Code 容量上限。</p>
-              <p className="text-slate-300">
-                請直接點下方「複製講稿連結」，透過 AirDrop、LINE 或備忘錄貼到 iPad 開啟即可匯入！
-              </p>
+          {transferMode === 'p2p' && p2pStatus && (
+            <div
+              className={`mb-3 flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium ring-1 ${
+                p2pSent
+                  ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/40'
+                  : 'bg-cyan-500/15 text-cyan-200 ring-cyan-400/30'
+              }`}
+            >
+              <Wifi className="h-3.5 w-3.5" />
+              <span>{p2pStatus}</span>
             </div>
-          ) : qrDataUrl ? (
+          )}
+
+          {qrDataUrl ? (
             <>
               <img
                 src={qrDataUrl}
@@ -116,12 +157,14 @@ export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
                 className="h-56 w-56 rounded-xl bg-white p-2 shadow-lg"
               />
               <p className="mt-3 text-xs text-slate-400">
-                用 iPad 相機掃描，開啟網頁後會自動將本篇講稿匯入 iPad 提詞機
+                {transferMode === 'p2p'
+                  ? '請保持此視窗開啟，用 iPad 掃描後會自動點對點接收完整長稿'
+                  : '用 iPad 相機掃描，開啟網頁後會自動將本篇講稿匯入 iPad 提詞機'}
               </p>
             </>
           ) : (
             <div className="flex h-56 w-56 items-center justify-center rounded-xl bg-white/5 text-xs text-slate-400">
-              正在壓縮並產生 QR Code…
+              正在產生 QR Code…
             </div>
           )}
 

@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   Bookmark,
   ChevronRight,
+  Eye,
+  EyeOff,
   FlipHorizontal2,
   Gauge,
   Hand,
@@ -135,9 +137,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const [simOpen, setSimOpen] = useState(false);
   const [simInput, setSimInput] = useState('');
 
-  // Chapter bookmark menu, 3-2-1 countdown, and Phone Remote Host state
+  // Chapter bookmark menu, 3-2-1 countdown, clean mode, live pace & Phone Remote Host state
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const [countdownRemaining, setCountdownRemaining] = useState<number | null>(null);
+  const [cleanMode, setCleanMode] = useState(false);
+  const [liveWpm, setLiveWpm] = useState<number | null>(null);
+  const [pinchFontBadge, setPinchFontBadge] = useState<number | null>(null);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [remoteRoomCode, setRemoteRoomCode] = useState('');
   const [remoteStatus, setRemoteStatus] = useState<RemoteConnectionStatus>('idle');
@@ -157,6 +162,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const audioMonitorRef = useRef<AudioLevelMonitor | null>(null);
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
   const remoteHostRef = useRef<RemoteHostSession | null>(null);
+  const micActiveRef = useRef(false);
+  const lastVoicePeakTsRef = useRef(0);
+  const paceSamplesRef = useRef<Array<{ ts: number; cursor: number }>>([]);
+  const pinchStartDistRef = useRef<number | null>(null);
+  const pinchStartFontRef = useRef(52);
+  const pinchBadgeTimerRef = useRef<number | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -216,6 +227,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       }
       if (countdownTimerRef.current !== null) {
         window.clearInterval(countdownTimerRef.current);
+      }
+      if (pinchBadgeTimerRef.current !== null) {
+        window.clearTimeout(pinchBadgeTimerRef.current);
       }
     };
   }, [refreshDevices]);
@@ -279,6 +293,21 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         setCursor(result.newCursor);
         consecutiveMissesRef.current = 0;
         setIsAligned(true);
+
+        // Update live speaking pace (rolling 14-second window)
+        const now = performance.now();
+        const samples = paceSamplesRef.current;
+        samples.push({ ts: now, cursor: result.newCursor });
+        while (samples.length > 2 && now - samples[0].ts > 14000) {
+          samples.shift();
+        }
+        const first = samples[0];
+        const elapsedMs = now - first.ts;
+        const deltaTokens = result.newCursor - first.cursor;
+        if (elapsedMs >= 4000 && deltaTokens >= 8) {
+          const wpm = Math.round(deltaTokens / (elapsedMs / 60000));
+          setLiveWpm(Math.max(40, Math.min(500, wpm)));
+        }
       } else {
         consecutiveMissesRef.current = Math.min(6, consecutiveMissesRef.current + 1);
         setIsAligned(false);
@@ -296,10 +325,22 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setStatusMessage('');
     isRunningRef.current = true;
     setIsRunning(true);
+    paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
+    setLiveWpm(null);
+    lastVoicePeakTsRef.current = performance.now();
 
     speech.start(settingsRef.current.language, {
       onResult: (evt) => {
         if (modeRef.current === 'voice' && isRunningRef.current) {
+          // Ambient noise gate: if mic monitor is active and sound stayed below gate for >1.4s, ignore phantom ASR
+          const gate = settingsRef.current.micNoiseGate;
+          if (
+            gate > 0 &&
+            micActiveRef.current &&
+            performance.now() - lastVoicePeakTsRef.current > 1400
+          ) {
+            return;
+          }
           processSpokenText(evt.combinedTranscript);
         }
       },
@@ -309,6 +350,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         if (status === 'error' || status === 'unsupported') {
           isRunningRef.current = false;
           setIsRunning(false);
+          micActiveRef.current = false;
           audio.stop();
           setMicLevel(0);
         }
@@ -316,9 +358,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     });
 
     const ok = await audio.start(
-      (level) => setMicLevel(level),
+      (level) => {
+        setMicLevel(level);
+        if (level >= settingsRef.current.micNoiseGate) {
+          lastVoicePeakTsRef.current = performance.now();
+        }
+      },
       settingsRef.current.selectedMicId || undefined
     );
+    micActiveRef.current = ok;
     if (ok) {
       refreshDevices();
     }
@@ -327,11 +375,14 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const stopVoiceTracking = useCallback(() => {
     speechProviderRef.current?.stop();
     audioMonitorRef.current?.stop();
+    micActiveRef.current = false;
     setMicLevel(0);
     isRunningRef.current = false;
     setIsRunning(false);
     setSpeechStatus('idle');
     setStatusMessage('');
+    paceSamplesRef.current = [];
+    setLiveWpm(null);
   }, []);
 
   const cancelCountdown = useCallback(() => {
@@ -428,6 +479,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       setLiveTranscript('');
       setIsAligned(false);
       setSimInput('');
+      paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
+      setLiveWpm(null);
 
       // Flush stale ASR transcript buffer & restart recognizer cleanly so
       // clicking backwards/forwards immediately resumes voice following here.
@@ -635,6 +688,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       setLiveTranscript('');
       setIsAligned(false);
       setSimInput('');
+      paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
+      setLiveWpm(null);
       if (modeRef.current === 'voice' && isRunningRef.current) {
         speechProviderRef.current?.resetContext();
       }
@@ -676,10 +731,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             if (el) {
               const guidePx =
                 container.clientHeight * (settingsRef.current.guideLinePosition / 100);
+              const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
+              const leadPx = settingsRef.current.scrollLeadLines * linePx;
               const elTop = getRelativeOffsetTop(el, container);
               const desiredScroll = Math.max(
                 0,
-                elTop - guidePx + el.offsetHeight * 0.5
+                elTop - guidePx + el.offsetHeight * 0.5 + leadPx
               );
 
               const diff = desiredScroll - container.scrollTop;
@@ -736,6 +793,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       } else if (e.key === 'Escape') {
         if (countdownRef.current !== null) {
           cancelCountdown();
+        } else if (cleanMode) {
+          setCleanMode(false);
         } else if (remoteModalOpen) {
           setRemoteModalOpen(false);
         } else if (chaptersOpen) {
@@ -748,6 +807,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           stopVoiceTracking();
           onExit();
         }
+      } else if (e.key === 'h' || e.key === 'H') {
+        e.preventDefault();
+        setCleanMode((v) => !v);
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         handleReset();
@@ -794,6 +856,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   }, [
     togglePlayPause,
     cancelCountdown,
+    cleanMode,
     remoteModalOpen,
     chaptersOpen,
     settingsOpen,
@@ -806,6 +869,47 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     jumpToToken,
     jumpRelativeChapter,
   ]);
+
+  // Two-finger pinch-to-zoom font size for iPad / touchscreens
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartDistRef.current = Math.hypot(dx, dy);
+      pinchStartFontRef.current = settingsRef.current.fontSize;
+    }
+  }, []);
+
+  const handleTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length === 2 && pinchStartDistRef.current) {
+        e.preventDefault();
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        const scale = dist / Math.max(20, pinchStartDistRef.current);
+        const nextFont = Math.max(
+          28,
+          Math.min(160, Math.round((pinchStartFontRef.current * scale) / 2) * 2)
+        );
+        if (nextFont !== settingsRef.current.fontSize) {
+          updateSettings({ fontSize: nextFont });
+          setPinchFontBadge(nextFont);
+          if (pinchBadgeTimerRef.current !== null) {
+            window.clearTimeout(pinchBadgeTimerRef.current);
+          }
+          pinchBadgeTimerRef.current = window.setTimeout(() => {
+            setPinchFontBadge(null);
+          }, 900);
+        }
+      }
+    },
+    [updateSettings]
+  );
+
+  const handleTouchEnd = useCallback(() => {
+    pinchStartDistRef.current = null;
+  }, []);
 
   const theme = THEME_STYLES[settings.theme];
   const progressPct =
@@ -838,7 +942,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         />
       </div>
 
-      {/* Top Broadcast Control Bar (solid surface without backdrop-blur to prevent iPadOS PWA blur glitches) */}
+      {/* Top Broadcast Control Bar (hidden in Zen / Clean filming mode) */}
+      {!cleanMode && (
       <header className="z-30 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0d1017] px-2.5 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
         {/* Left: Back + Title + Timer */}
         <div className="flex items-center gap-2 sm:gap-3">
@@ -1085,6 +1190,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
           <button
             type="button"
+            onClick={() => setCleanMode(true)}
+            title="純淨拍攝模式：隱藏上下工具列 (H)"
+            className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
+          >
+            <EyeOff className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSettingsOpen(true)}
             title="開啟進階設定"
             className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
@@ -1093,6 +1207,36 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           </button>
         </div>
       </header>
+      )}
+
+      {/* Discreet corner controls when Zen / Clean filming mode is active */}
+      {cleanMode && (
+        <div className="fixed right-3 top-[calc(env(safe-area-inset-top)+0.75rem)] z-40 flex items-center gap-1.5 opacity-40 transition hover:opacity-100">
+          {mode !== 'manual' && (
+            <button
+              type="button"
+              onClick={togglePlayPause}
+              title="開始／暫停"
+              className={`rounded-full p-2.5 shadow-lg ring-1 cursor-pointer ${
+                isRunning
+                  ? 'bg-rose-500/80 text-white ring-rose-400/50'
+                  : 'bg-cyan-500/80 text-slate-950 ring-cyan-300/60'
+              }`}
+            >
+              {isRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setCleanMode(false)}
+            title="顯示控制列 (H / Esc)"
+            className="flex items-center gap-1 rounded-full bg-black/75 px-3 py-2 text-xs font-medium text-slate-200 ring-1 ring-white/20 cursor-pointer"
+          >
+            <Eye className="h-4 w-4 text-cyan-300" />
+            顯示工具列
+          </button>
+        </div>
+      )}
 
       {/* Optional Speech Simulation Bar (great for testing alignment without a mic) */}
       {simOpen && (
@@ -1157,6 +1301,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         <div
           ref={scrollRef}
           onWheel={handleWheel}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
           className="prompter-scroll-hide relative h-full w-full overflow-y-auto"
         >
           <div
@@ -1265,6 +1412,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       </div>
 
       {/* Bottom Live Telemetry & Transcript Footer */}
+      {!cleanMode && (
       <footer className="z-20 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0c0f15] px-4 py-2.5 text-xs">
         {/* Left: Mic Status + Real-time VU Meter */}
         <div className="flex items-center gap-3">
@@ -1319,6 +1467,29 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               })}
             </div>
           )}
+
+          {/* Live Speaking Pace (WPM) Meter */}
+          {mode === 'voice' && liveWpm !== null && (
+            <div
+              title={`目標語速 ${settings.wordsPerMinute} 字/分`}
+              className={`font-mono-num flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${
+                liveWpm > settings.wordsPerMinute * 1.2
+                  ? 'bg-amber-500/20 text-amber-300 ring-amber-400/40'
+                  : liveWpm < settings.wordsPerMinute * 0.75
+                  ? 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/35'
+                  : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+              }`}
+            >
+              <span>{liveWpm} 字/分</span>
+              <span className="hidden sm:inline">
+                {liveWpm > settings.wordsPerMinute * 1.2
+                  ? '· 略快'
+                  : liveWpm < settings.wordsPerMinute * 0.75
+                  ? '· 略慢'
+                  : '· 適中'}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Center: Live ASR Transcript Preview */}
@@ -1358,10 +1529,26 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">F</kbd>
           <span>全螢幕</span>
           <span>·</span>
+          <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">H</kbd>
+          <span>純淨</span>
+          <span>·</span>
           <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">R</kbd>
           <span>歸零</span>
         </div>
       </footer>
+      )}
+
+      {/* Pinch-to-zoom font size floating toast */}
+      {pinchFontBadge !== null && (
+        <div className="pointer-events-none fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-black/80 px-5 py-3 text-center shadow-2xl ring-1 ring-cyan-400/40">
+          <div className="font-mono-num text-2xl font-bold text-cyan-300">
+            {pinchFontBadge} px
+          </div>
+          <div className="text-xs text-slate-300">
+            約 {Math.round(pinchFontBadge * 0.75)} pt
+          </div>
+        </div>
+      )}
 
       {/* 3-2-1 Countdown Overlay */}
       {countdownRemaining !== null && (

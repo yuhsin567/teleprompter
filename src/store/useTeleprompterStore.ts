@@ -1,33 +1,63 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { PrompterSettings, ScriptDocument } from '../types/teleprompter';
+import type {
+  DeviceLayoutProfile,
+  DeviceProfileKey,
+  PrompterSettings,
+  ScriptDocument,
+} from '../types/teleprompter';
 import { SAMPLE_SCRIPTS } from '../data/sampleScripts';
 
-export const DEFAULT_SETTINGS: PrompterSettings = {
-  fontSize: 52,
-  lineHeight: 1.6,
-  contentWidth: 72,
-  guideLinePosition: 32,
-  mirrorHorizontal: false,
-  mirrorVertical: false,
-  theme: 'obsidian',
-  autoScrollSpeed: 65,
-  language: 'zh-TW',
-  sensitivity: 'balanced',
-  selectedMicId: '',
-  showLiveTranscript: true,
-  showReadingGuide: true,
-  dimReadText: true,
-  wordsPerMinute: 220,
-  countdownSeconds: 3,
-  speechEngine: 'browser',
-  deepgramApiKey: '',
+export function detectDeviceProfile(): DeviceProfileKey {
+  if (typeof window === 'undefined') return 'desktop';
+  const w = window.innerWidth;
+  if (w < 640) return 'mobile';
+  if (w <= 1080) return 'tablet';
+  return 'desktop';
+}
+
+export const DEFAULT_DEVICE_LAYOUTS: Record<DeviceProfileKey, DeviceLayoutProfile> = {
+  mobile: { fontSize: 34, contentWidth: 92, lineHeight: 1.55 },
+  tablet: { fontSize: 64, contentWidth: 78, lineHeight: 1.6 },
+  desktop: { fontSize: 52, contentWidth: 72, lineHeight: 1.6 },
 };
+
+export function getDefaultSettingsForDevice(
+  profile: DeviceProfileKey = detectDeviceProfile()
+): PrompterSettings {
+  const layout = DEFAULT_DEVICE_LAYOUTS[profile];
+  return {
+    fontSize: layout.fontSize,
+    lineHeight: layout.lineHeight,
+    contentWidth: layout.contentWidth,
+    guideLinePosition: 32,
+    mirrorHorizontal: false,
+    mirrorVertical: false,
+    theme: 'obsidian',
+    autoScrollSpeed: 65,
+    language: 'zh-TW',
+    sensitivity: 'balanced',
+    selectedMicId: '',
+    showLiveTranscript: true,
+    showReadingGuide: true,
+    dimReadText: true,
+    wordsPerMinute: 220,
+    scrollLeadLines: 0.5,
+    micNoiseGate: 0.04,
+    countdownSeconds: 3,
+    speechEngine: 'browser',
+    deepgramApiKey: '',
+  };
+}
+
+export const DEFAULT_SETTINGS: PrompterSettings = getDefaultSettingsForDevice('desktop');
 
 interface TeleprompterState {
   scripts: ScriptDocument[];
   activeScriptId: string;
   settings: PrompterSettings;
+  deviceLayouts: Record<DeviceProfileKey, DeviceLayoutProfile>;
+  activeDeviceProfile: DeviceProfileKey;
 
   selectScript: (id: string) => void;
   createScript: (title?: string, content?: string) => string;
@@ -35,6 +65,7 @@ interface TeleprompterState {
   duplicateScript: (id: string) => string | null;
   deleteScript: (id: string) => void;
   updateSettings: (patch: Partial<PrompterSettings>) => void;
+  syncDeviceProfile: (profile?: DeviceProfileKey) => void;
   resetSettings: () => void;
 }
 
@@ -42,12 +73,16 @@ function generateId(): string {
   return `script-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+const initialProfile = detectDeviceProfile();
+
 export const useTeleprompterStore = create<TeleprompterState>()(
   persist(
     (set, get) => ({
       scripts: SAMPLE_SCRIPTS,
       activeScriptId: SAMPLE_SCRIPTS[0].id,
-      settings: DEFAULT_SETTINGS,
+      settings: getDefaultSettingsForDevice(initialProfile),
+      deviceLayouts: { ...DEFAULT_DEVICE_LAYOUTS },
+      activeDeviceProfile: initialProfile,
 
       selectScript: (id) => set({ activeScriptId: id }),
 
@@ -113,24 +148,105 @@ export const useTeleprompterStore = create<TeleprompterState>()(
       },
 
       updateSettings: (patch) => {
-        set((state) => ({
-          settings: { ...state.settings, ...patch },
-        }));
+        set((state) => {
+          const nextSettings = { ...state.settings, ...patch };
+          const profile = detectDeviceProfile();
+          const hasLayoutChange =
+            patch.fontSize !== undefined ||
+            patch.contentWidth !== undefined ||
+            patch.lineHeight !== undefined;
+
+          return {
+            settings: nextSettings,
+            activeDeviceProfile: profile,
+            deviceLayouts: hasLayoutChange
+              ? {
+                  ...state.deviceLayouts,
+                  [profile]: {
+                    fontSize: nextSettings.fontSize,
+                    contentWidth: nextSettings.contentWidth,
+                    lineHeight: nextSettings.lineHeight,
+                  },
+                }
+              : state.deviceLayouts,
+          };
+        });
       },
 
-      resetSettings: () => set({ settings: DEFAULT_SETTINGS }),
+      syncDeviceProfile: (profile = detectDeviceProfile()) => {
+        set((state) => {
+          if (state.activeDeviceProfile === profile) return state;
+          const layout = state.deviceLayouts[profile] ?? DEFAULT_DEVICE_LAYOUTS[profile];
+          return {
+            activeDeviceProfile: profile,
+            settings: {
+              ...state.settings,
+              fontSize: layout.fontSize,
+              contentWidth: layout.contentWidth,
+              lineHeight: layout.lineHeight,
+            },
+          };
+        });
+      },
+
+      resetSettings: () => {
+        const profile = detectDeviceProfile();
+        const defaults = getDefaultSettingsForDevice(profile);
+        set((state) => ({
+          settings: defaults,
+          activeDeviceProfile: profile,
+          deviceLayouts: {
+            ...state.deviceLayouts,
+            [profile]: { ...DEFAULT_DEVICE_LAYOUTS[profile] },
+          },
+        }));
+      },
     }),
     {
       name: 'flowprompt-storage-v1',
       merge: (persistedState, currentState) => {
         const persisted = (persistedState as Partial<TeleprompterState> | undefined) ?? {};
+        const profile = detectDeviceProfile();
+        const mergedLayouts: Record<DeviceProfileKey, DeviceLayoutProfile> = {
+          mobile: {
+            ...DEFAULT_DEVICE_LAYOUTS.mobile,
+            ...(persisted.deviceLayouts?.mobile ?? {}),
+          },
+          tablet: {
+            ...DEFAULT_DEVICE_LAYOUTS.tablet,
+            ...(persisted.deviceLayouts?.tablet ?? {}),
+          },
+          desktop: {
+            ...DEFAULT_DEVICE_LAYOUTS.desktop,
+            ...(persisted.deviceLayouts?.desktop ?? {}),
+          },
+        };
+        const baseDefaults = getDefaultSettingsForDevice(profile);
+        const persistedSettings: Partial<PrompterSettings> = persisted.settings ?? {};
+        const mergedSettings: PrompterSettings = {
+          ...baseDefaults,
+          ...persistedSettings,
+          // Apply device-specific layout profile if persisted state predates deviceLayouts
+          fontSize: persisted.deviceLayouts
+            ? mergedLayouts[profile].fontSize
+            : profile === 'mobile' && persistedSettings.fontSize === 52
+            ? DEFAULT_DEVICE_LAYOUTS.mobile.fontSize
+            : persistedSettings.fontSize ?? baseDefaults.fontSize,
+          contentWidth: persisted.deviceLayouts
+            ? mergedLayouts[profile].contentWidth
+            : profile === 'mobile' && persistedSettings.contentWidth === 72
+            ? DEFAULT_DEVICE_LAYOUTS.mobile.contentWidth
+            : persistedSettings.contentWidth ?? baseDefaults.contentWidth,
+          lineHeight: persisted.deviceLayouts
+            ? mergedLayouts[profile].lineHeight
+            : persistedSettings.lineHeight ?? baseDefaults.lineHeight,
+        };
         return {
           ...currentState,
           ...persisted,
-          settings: {
-            ...DEFAULT_SETTINGS,
-            ...(persisted.settings ?? {}),
-          },
+          activeDeviceProfile: profile,
+          deviceLayouts: mergedLayouts,
+          settings: mergedSettings,
         };
       },
     }
