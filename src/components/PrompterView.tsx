@@ -870,20 +870,29 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     jumpRelativeChapter,
   ]);
 
-  // Two-finger pinch-to-zoom font size for iPad / touchscreens
-  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      pinchStartDistRef.current = Math.hypot(dx, dy);
-      pinchStartFontRef.current = settingsRef.current.fontSize;
-    }
-  }, []);
+  // Native non-passive pinch-to-zoom font size & iOS Safari page-zoom blocker
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
 
-  const handleTouchMove = useCallback(
-    (e: React.TouchEvent<HTMLDivElement>) => {
-      if (e.touches.length === 2 && pinchStartDistRef.current) {
+    const onGesture = (e: Event) => {
+      e.preventDefault();
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
         e.preventDefault();
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        pinchStartDistRef.current = Math.hypot(dx, dy);
+        pinchStartFontRef.current = settingsRef.current.fontSize;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        if (!pinchStartDistRef.current) return;
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
         const dist = Math.hypot(dx, dy);
@@ -903,13 +912,32 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           }, 900);
         }
       }
-    },
-    [updateSettings]
-  );
+    };
 
-  const handleTouchEnd = useCallback(() => {
-    pinchStartDistRef.current = null;
-  }, []);
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        pinchStartDistRef.current = null;
+      }
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd);
+    el.addEventListener('touchcancel', onTouchEnd);
+    document.addEventListener('gesturestart', onGesture, { passive: false });
+    document.addEventListener('gesturechange', onGesture, { passive: false });
+    document.addEventListener('gestureend', onGesture, { passive: false });
+
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      document.removeEventListener('gesturestart', onGesture);
+      document.removeEventListener('gesturechange', onGesture);
+      document.removeEventListener('gestureend', onGesture);
+    };
+  }, [updateSettings]);
 
   const theme = THEME_STYLES[settings.theme];
   const progressPct =
@@ -1122,27 +1150,33 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               </button>
 
               {chaptersOpen && (
-                <div className="absolute right-0 top-full z-40 mt-2 w-60 rounded-xl border border-white/10 bg-[#11151d]/95 p-2 shadow-2xl backdrop-blur-md">
-                  <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    段落書籤（NG 快速重唸）
+                <>
+                  <div
+                    onClick={() => setChaptersOpen(false)}
+                    className="fixed inset-0 z-40"
+                  />
+                  <div className="fixed left-3 right-3 top-[calc(var(--pwa-safe-top)+3.5rem)] z-50 rounded-xl border border-white/15 bg-[#11151d] p-2.5 shadow-2xl sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-64">
+                    <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      段落書籤（NG 快速重唸）
+                    </div>
+                    <div className="mt-1 max-h-64 space-y-1 overflow-y-auto">
+                      {parsed.chapters.map((ch) => (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => {
+                            jumpToToken(ch.targetTokenIndex);
+                            setChaptersOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 transition hover:bg-cyan-500/15 hover:text-cyan-200 cursor-pointer"
+                        >
+                          <Bookmark className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                          <span className="truncate">{ch.title}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="mt-1 max-h-64 space-y-1 overflow-y-auto">
-                    {parsed.chapters.map((ch) => (
-                      <button
-                        key={ch.id}
-                        type="button"
-                        onClick={() => {
-                          jumpToToken(ch.targetTokenIndex);
-                          setChaptersOpen(false);
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 transition hover:bg-cyan-500/15 hover:text-cyan-200 cursor-pointer"
-                      >
-                        <Bookmark className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                        <span className="truncate">{ch.title}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                </>
               )}
             </div>
           )}
@@ -1301,10 +1335,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         <div
           ref={scrollRef}
           onWheel={handleWheel}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          className="prompter-scroll-hide relative h-full w-full overflow-y-auto"
+          className="prompter-scroll-hide relative h-full w-full touch-pan-y overflow-y-auto"
         >
           <div
             className="mx-auto transition-[max-width] duration-200"
