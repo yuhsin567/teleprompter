@@ -1,0 +1,85 @@
+export type PrompterMode = 'voice' | 'auto' | 'manual';
+
+export type SpeechLanguage = 'zh-TW' | 'zh-CN' | 'en-US';
+
+export type AlignmentSensitivity = 'strict' | 'balanced' | 'relaxed';
+
+export type PrompterTheme = 'obsidian' | 'pure-black' | 'contrast-yellow';
+
+export interface ScriptDocument {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+  createdAt: number;
+}
+
+export interface PrompterSettings {
+  fontSize: number; // px, 28 - 96
+  lineHeight: number; // 1.3 - 2.2
+  contentWidth: number; // %, 45 - 95 (narrower reduces eye scan on camera)
+  guideLinePosition: number; // %, 20 - 50 from top
+  mirrorHorizontal: boolean;
+  mirrorVertical: boolean;
+  theme: PrompterTheme;
+  autoScrollSpeed: number; // px per second, 15 - 240
+  language: SpeechLanguage;
+  sensitivity: AlignmentSensitivity;
+  selectedMicId: string; // '' for default
+  showLiveTranscript: boolean;
+  showReadingGuide: boolean;
+  dimReadText: boolean;
+  wordsPerMinute: number; // for duration estimation (chars/min for Chinese)
+}
+
+export interface SpeakableToken {
+  /** Global index in script's speakable token array */
+  index: number;
+  /** Original segment ID this token belongs to (for DOM scroll targeting) */
+  segmentId: string;
+  /** Paragraph index */
+  paragraphIndex: number;
+  /** Normalized display/comparison text (lowercase for EN, digit->CN for numbers) */
+  normalized: string;
+  /** Exact pinyin without tone (for CJK) or lowercase word (for EN) */
+  phonetic: string;
+  /** Loose phonetic (Taiwanese Mandarin retroflex/nasal collapsed) */
+  loosePhonetic: string;
+  /** Whether this token is a CJK character or English word */
+  kind: 'cjk' | 'latin';
+}
+
+export interface DisplaySegment {
+  id: string;
+  kind: 'word' | 'cue' | 'punct' | 'space';
+  text: string;
+  /** Inclusive start index in SpeakableToken[] (only for kind === 'word') */
+  speakableStart?: number;
+  /** Exclusive end index in SpeakableToken[] (only for kind === 'word') */
+  speakableEnd?: number;
+}
+
+export interface ParsedParagraph {
+  index: number;
+  segments: DisplaySegment[];
+}
+
+export interface ParsedScript {
+  paragraphs: ParsedParagraph[];
+  speakableTokens: SpeakableToken[];
+  /** Character/word count for timing estimation (excludes cues & punctuation) */
+  speakableCount: number;
+}
+
+export type SpeechStatus = 'idle' | 'listening' | 'reconnecting' | 'error' | 'unsupported';
+
+export interface SpeechResultEvent {
+  /** Finalized text in the current recognition session segment */
+  finalTranscript: string;
+  /** Live unstable interim text currently being spoken */
+  interimTranscript: string;
+  /** Combined rolling transcript for alignment */
+  combinedTranscript: string;
+  /** Whether the latest chunk was finalized */
+  isFinal: boolean;
+}

@@ -1,0 +1,158 @@
+import React, { useRef } from 'react';
+import {
+  Copy,
+  FileText,
+  Plus,
+  Radio,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { useTeleprompterStore } from '../store/useTeleprompterStore';
+import { parseScript } from '../engine/tokenizer';
+
+function formatDuration(tokenCount: number, wpm: number): string {
+  const totalSec = Math.max(0, Math.round((tokenCount / Math.max(60, wpm)) * 60));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins} 分 ${secs.toString().padStart(2, '0')} 秒` : `${secs} 秒`;
+}
+
+export const Sidebar: React.FC = () => {
+  const scripts = useTeleprompterStore((s) => s.scripts);
+  const activeScriptId = useTeleprompterStore((s) => s.activeScriptId);
+  const wpm = useTeleprompterStore((s) => s.settings.wordsPerMinute);
+  const selectScript = useTeleprompterStore((s) => s.selectScript);
+  const createScript = useTeleprompterStore((s) => s.createScript);
+  const duplicateScript = useTeleprompterStore((s) => s.duplicateScript);
+  const deleteScript = useTeleprompterStore((s) => s.deleteScript);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      const baseName = file.name.replace(/\.(txt|md|markdown)$/i, '');
+      createScript(baseName || '匯入的講稿', text);
+    };
+    reader.readAsText(file, 'utf-8');
+    e.target.value = '';
+  };
+
+  return (
+    <aside className="flex h-full w-72 shrink-0 flex-col border-r border-white/10 bg-[#0e1117]">
+      {/* Brand header */}
+      <div className="flex items-center gap-2.5 border-b border-white/10 px-4 py-4">
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-emerald-400 text-slate-950 shadow-lg shadow-cyan-500/20">
+          <Radio className="h-5 w-5" />
+        </div>
+        <div>
+          <h1 className="text-base font-bold tracking-tight text-white">FlowPrompt</h1>
+          <p className="text-[11px] text-slate-400">語音跟隨智慧提詞機</p>
+        </div>
+      </div>
+
+      {/* Actions */}
+      <div className="flex gap-2 p-3">
+        <button
+          type="button"
+          onClick={() => createScript('新講稿', '')}
+          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-300 ring-1 ring-cyan-400/30 transition hover:bg-cyan-500/25 cursor-pointer"
+        >
+          <Plus className="h-4 w-4" />
+          新增講稿
+        </button>
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          title="匯入 .txt 或 .md 檔案"
+          className="flex items-center justify-center gap-1 rounded-lg bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 cursor-pointer"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          匯入
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".txt,.md,.markdown"
+          onChange={handleImportFile}
+          className="hidden"
+        />
+      </div>
+
+      {/* Script list */}
+      <div className="flex-1 space-y-1 overflow-y-auto px-2.5 pb-4">
+        <div className="px-2 pb-1 pt-1 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+          我的講稿 ({scripts.length})
+        </div>
+
+        {scripts.map((doc) => {
+          const isActive = doc.id === activeScriptId;
+          const count = parseScript(doc.content).speakableCount;
+          return (
+            <div
+              key={doc.id}
+              onClick={() => selectScript(doc.id)}
+              className={`group relative flex cursor-pointer flex-col rounded-xl px-3 py-2.5 transition ${
+                isActive
+                  ? 'bg-white/10 text-white ring-1 ring-cyan-400/40'
+                  : 'text-slate-300 hover:bg-white/5'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <FileText
+                    className={`h-4 w-4 shrink-0 ${
+                      isActive ? 'text-cyan-400' : 'text-slate-500'
+                    }`}
+                  />
+                  <span className="truncate text-sm font-medium">
+                    {doc.title || '未命名講稿'}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                  <button
+                    type="button"
+                    title="複製講稿"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      duplicateScript(doc.id);
+                    }}
+                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title="刪除講稿"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deleteScript(doc.id);
+                    }}
+                    className="rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-1.5 flex items-center gap-2 pl-6 text-[11px] text-slate-500">
+                <span className="font-mono-num">{count} 字</span>
+                <span>·</span>
+                <span>約 {formatDuration(count, wpm)}</span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Footer note */}
+      <div className="border-t border-white/10 px-4 py-3 text-[11px] leading-relaxed text-slate-500">
+        所有講稿皆自動儲存在本機瀏覽器中。建議使用 <span className="text-slate-300">Chrome / Edge</span> 獲得最佳語音跟隨體驗。
+      </div>
+    </aside>
+  );
+};
