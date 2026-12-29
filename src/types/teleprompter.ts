@@ -6,6 +6,8 @@ export type AlignmentSensitivity = 'strict' | 'balanced' | 'relaxed';
 
 export type PrompterTheme = 'obsidian' | 'pure-black' | 'contrast-yellow';
 
+export type SpeechEngine = 'browser' | 'deepgram';
+
 export interface ScriptDocument {
   id: string;
   title: string;
@@ -30,6 +32,9 @@ export interface PrompterSettings {
   showReadingGuide: boolean;
   dimReadText: boolean;
   wordsPerMinute: number; // for duration estimation (chars/min for Chinese)
+  countdownSeconds: number; // 0, 3, or 5 seconds before starting
+  speechEngine: SpeechEngine;
+  deepgramApiKey: string;
 }
 
 export interface SpeakableToken {
@@ -51,12 +56,20 @@ export interface SpeakableToken {
 
 export interface DisplaySegment {
   id: string;
-  kind: 'word' | 'cue' | 'punct' | 'space';
+  kind: 'word' | 'cue' | 'chapter' | 'punct' | 'space';
   text: string;
   /** Inclusive start index in SpeakableToken[] (only for kind === 'word') */
   speakableStart?: number;
   /** Exclusive end index in SpeakableToken[] (only for kind === 'word') */
   speakableEnd?: number;
+}
+
+export interface ScriptChapter {
+  id: string;
+  title: string;
+  paragraphIndex: number;
+  /** First speakable token index at or after this chapter heading */
+  targetTokenIndex: number;
 }
 
 export interface ParsedParagraph {
@@ -67,7 +80,8 @@ export interface ParsedParagraph {
 export interface ParsedScript {
   paragraphs: ParsedParagraph[];
   speakableTokens: SpeakableToken[];
-  /** Character/word count for timing estimation (excludes cues & punctuation) */
+  chapters: ScriptChapter[];
+  /** Character/word count for timing estimation (excludes cues, chapters & punctuation) */
   speakableCount: number;
 }
 

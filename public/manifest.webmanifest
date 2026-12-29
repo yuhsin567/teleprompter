@@ -1,0 +1,19 @@
+{
+  "name": "FlowPrompt 語音跟隨提詞機",
+  "short_name": "FlowPrompt",
+  "description": "免付費、支援中英夾雜語音跟隨、手機遠端遙控與鏡像翻轉的專業網頁提詞機",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#080a0f",
+  "theme_color": "#080a0f",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

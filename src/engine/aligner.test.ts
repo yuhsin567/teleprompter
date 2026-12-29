@@ -107,4 +107,19 @@ describe('parseScript & alignSpokenText', () => {
     expect(r.matched).toBe(true);
     expect(r.newCursor).toBe(16);
   });
+
+  it('extracts ## chapter bookmarks without adding heading words to speakable tokens', () => {
+    const scriptWithChapters = `## 開場段落
+哈囉大家好
+## 重點介紹
+今天聊聊 AI`;
+    const parsed = parseScript(scriptWithChapters);
+    expect(parsed.chapters).toHaveLength(2);
+    expect(parsed.chapters[0].title).toBe('開場段落');
+    expect(parsed.chapters[0].targetTokenIndex).toBe(0);
+    expect(parsed.chapters[1].title).toBe('重點介紹');
+    expect(parsed.chapters[1].targetTokenIndex).toBe(5);
+    const joined = parsed.speakableTokens.map((t) => t.normalized).join('');
+    expect(joined).toBe('哈囉大家好今天聊聊ai');
+  });
 });

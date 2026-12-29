@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bookmark,
   ChevronRight,
   FlipHorizontal2,
   Gauge,
@@ -15,21 +16,30 @@ import {
   Plus,
   RotateCcw,
   Settings,
+  Smartphone,
   Terminal,
   AlertTriangle,
 } from 'lucide-react';
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import { parseScript } from '../engine/tokenizer';
 import { alignSpokenText } from '../engine/aligner';
-import { WebSpeechProvider } from '../services/speechProvider';
+import { WebSpeechProvider, type SpeechProvider } from '../services/speechProvider';
+import { DeepgramSpeechProvider } from '../services/deepgramSpeechProvider';
 import {
   AudioLevelMonitor,
   listAudioInputDevices,
   type AudioInputDevice,
 } from '../services/audioMonitor';
 import { ScreenWakeLock } from '../services/wakeLock';
+import { RemoteHostSession } from '../services/remoteSync';
 import type { PrompterMode, SpeechStatus } from '../types/teleprompter';
+import type {
+  RemoteCommand,
+  RemoteConnectionStatus,
+  RemoteSyncState,
+} from '../types/remote';
 import { SettingsDrawer } from './SettingsDrawer';
+import { RemotePairingModal } from './RemotePairingModal';
 
 interface PrompterViewProps {
   onExit: () => void;
@@ -81,6 +91,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const activeScriptId = useTeleprompterStore((s) => s.activeScriptId);
   const settings = useTeleprompterStore((s) => s.settings);
   const updateSettings = useTeleprompterStore((s) => s.updateSettings);
+  const updateScript = useTeleprompterStore((s) => s.updateScript);
 
   const activeDoc = useMemo(
     () => scripts.find((s) => s.id === activeScriptId) ?? scripts[0],
@@ -124,6 +135,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const [simOpen, setSimOpen] = useState(false);
   const [simInput, setSimInput] = useState('');
 
+  // Chapter bookmark menu, 3-2-1 countdown, and Phone Remote Host state
+  const [chaptersOpen, setChaptersOpen] = useState(false);
+  const [countdownRemaining, setCountdownRemaining] = useState<number | null>(null);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteRoomCode, setRemoteRoomCode] = useState('');
+  const [remoteStatus, setRemoteStatus] = useState<RemoteConnectionStatus>('idle');
+  const [remoteConnectedCount, setRemoteConnectedCount] = useState(0);
+  const [remoteStatusMsg, setRemoteStatusMsg] = useState('');
+
   // Mutable refs for 60fps loop & speech callbacks without stale closures
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -132,9 +152,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const consecutiveMissesRef = useRef(0);
   const manualScrollUntilRef = useRef(0);
   const wheelSyncTimerRef = useRef<number | null>(null);
-  const speechProviderRef = useRef<WebSpeechProvider | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+  const speechProviderRef = useRef<SpeechProvider | null>(null);
   const audioMonitorRef = useRef<AudioLevelMonitor | null>(null);
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
+  const remoteHostRef = useRef<RemoteHostSession | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -142,28 +164,31 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   modeRef.current = mode;
   const isRunningRef = useRef(isRunning);
   isRunningRef.current = isRunning;
+  const activeDocRef = useRef(activeDoc);
+  activeDocRef.current = activeDoc;
+  const parsedRef = useRef(parsed);
+  parsedRef.current = parsed;
+  const speechStatusRef = useRef(speechStatus);
+  speechStatusRef.current = speechStatus;
+  const elapsedSecRef = useRef(elapsedSec);
+  elapsedSecRef.current = elapsedSec;
+  const liveTranscriptRef = useRef(liveTranscript);
+  liveTranscriptRef.current = liveTranscript;
+  const countdownRef = useRef<number | null>(countdownRemaining);
+  countdownRef.current = countdownRemaining;
 
   const refreshDevices = useCallback(async () => {
     const devices = await listAudioInputDevices();
     setAudioDevices(devices);
   }, []);
 
-  // Initialize services & Screen Wake Lock
+  // Initialize audio monitor & Screen Wake Lock
   useEffect(() => {
-    const speech = new WebSpeechProvider();
     const audio = new AudioLevelMonitor();
     const wakeLock = new ScreenWakeLock();
 
-    speechProviderRef.current = speech;
     audioMonitorRef.current = audio;
     wakeLockRef.current = wakeLock;
-
-    if (!speech.isSupported()) {
-      setSpeechStatus('unsupported');
-      setStatusMessage(
-        '此瀏覽器不支援原生語音辨識，建議使用 Chrome / Edge，或切換為「定速捲動」。'
-      );
-    }
 
     wakeLock.acquire();
     refreshDevices();
@@ -181,14 +206,46 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     return () => {
       document.removeEventListener('visibilitychange', onVisChange);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
-      speech.stop();
+      speechProviderRef.current?.stop();
       audio.stop();
       wakeLock.release();
+      remoteHostRef.current?.destroy();
+      remoteHostRef.current = null;
       if (wheelSyncTimerRef.current !== null) {
         window.clearTimeout(wheelSyncTimerRef.current);
       }
+      if (countdownTimerRef.current !== null) {
+        window.clearInterval(countdownTimerRef.current);
+      }
     };
   }, [refreshDevices]);
+
+  // Instantiate active speech provider (Browser native Web Speech API vs Deepgram Cloud STT)
+  useEffect(() => {
+    speechProviderRef.current?.stop();
+    const provider: SpeechProvider =
+      settings.speechEngine === 'deepgram'
+        ? new DeepgramSpeechProvider(settings.deepgramApiKey, settings.selectedMicId)
+        : new WebSpeechProvider();
+    speechProviderRef.current = provider;
+
+    if (settings.speechEngine === 'browser' && !provider.isSupported()) {
+      setSpeechStatus('unsupported');
+      setStatusMessage(
+        '此瀏覽器不支援原生語音辨識，建議使用 Chrome / Edge，或於設定切至「Deepgram 雲端」／「定速捲動」。'
+      );
+    } else {
+      setSpeechStatus('idle');
+      setStatusMessage('');
+    }
+
+    if (isRunningRef.current && modeRef.current === 'voice') {
+      audioMonitorRef.current?.stop();
+      setMicLevel(0);
+      isRunningRef.current = false;
+      setIsRunning(false);
+    }
+  }, [settings.speechEngine, settings.deepgramApiKey, settings.selectedMicId]);
 
   // Keep speech provider language synced
   useEffect(() => {
@@ -277,30 +334,84 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setStatusMessage('');
   }, []);
 
+  const cancelCountdown = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    countdownRef.current = null;
+    setCountdownRemaining(null);
+  }, []);
+
+  const startPlaybackImmediately = useCallback(() => {
+    cancelCountdown();
+    if (modeRef.current === 'voice') {
+      void startVoiceTracking();
+    } else if (modeRef.current === 'auto') {
+      isRunningRef.current = true;
+      setIsRunning(true);
+    }
+  }, [cancelCountdown, startVoiceTracking]);
+
+  const startWithOptionalCountdown = useCallback(() => {
+    const secs = settingsRef.current.countdownSeconds;
+    if (!secs || secs <= 0) {
+      startPlaybackImmediately();
+      return;
+    }
+
+    cancelCountdown();
+    let remaining = secs;
+    countdownRef.current = remaining;
+    setCountdownRemaining(remaining);
+
+    countdownTimerRef.current = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        startPlaybackImmediately();
+      } else {
+        countdownRef.current = remaining;
+        setCountdownRemaining(remaining);
+      }
+    }, 1000);
+  }, [cancelCountdown, startPlaybackImmediately]);
+
   const togglePlayPause = useCallback(() => {
-    if (mode === 'voice') {
-      if (isRunning) {
+    if (countdownRef.current !== null) {
+      // Pressing play again during countdown starts immediately
+      startPlaybackImmediately();
+      return;
+    }
+    if (modeRef.current === 'voice') {
+      if (isRunningRef.current) {
         stopVoiceTracking();
       } else {
-        startVoiceTracking();
+        startWithOptionalCountdown();
       }
-    } else if (mode === 'auto') {
-      setIsRunning((prev) => !prev);
+    } else if (modeRef.current === 'auto') {
+      if (isRunningRef.current) {
+        isRunningRef.current = false;
+        setIsRunning(false);
+      } else {
+        startWithOptionalCountdown();
+      }
     }
-  }, [mode, isRunning, startVoiceTracking, stopVoiceTracking]);
+  }, [startPlaybackImmediately, startWithOptionalCountdown, stopVoiceTracking]);
 
   const handleModeChange = useCallback(
     (nextMode: PrompterMode) => {
-      if (nextMode === mode) return;
+      if (nextMode === modeRef.current) return;
+      cancelCountdown();
       // Stop active voice session when leaving voice mode
-      if (mode === 'voice' && isRunning) {
+      if (modeRef.current === 'voice' && isRunningRef.current) {
         stopVoiceTracking();
       } else {
+        isRunningRef.current = false;
         setIsRunning(false);
       }
       setMode(nextMode);
     },
-    [mode, isRunning, stopVoiceTracking]
+    [cancelCountdown, stopVoiceTracking]
   );
 
   const jumpToToken = useCallback(
@@ -328,6 +439,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   );
 
   const handleReset = useCallback(() => {
+    cancelCountdown();
     jumpToToken(0);
     setElapsedSec(0);
     setLiveTranscript('');
@@ -335,7 +447,144 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     if (scrollRef.current) {
       scrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  }, [jumpToToken]);
+  }, [cancelCountdown, jumpToToken]);
+
+  const jumpRelativeChapter = useCallback(
+    (direction: -1 | 1) => {
+      const chapters = parsedRef.current.chapters;
+      if (chapters.length === 0) return;
+      const cur = cursorRef.current;
+      if (direction === 1) {
+        const next = chapters.find((ch) => ch.targetTokenIndex > cur + 2);
+        if (next) jumpToToken(next.targetTokenIndex);
+      } else {
+        // Find previous chapter before current cursor (allow 4-token grace to jump to earlier chapter)
+        let prev = chapters[0];
+        for (const ch of chapters) {
+          if (ch.targetTokenIndex < Math.max(0, cur - 4)) {
+            prev = ch;
+          } else {
+            break;
+          }
+        }
+        jumpToToken(prev.targetTokenIndex);
+      }
+    },
+    [jumpToToken]
+  );
+
+  // Build snapshot of state for Phone Remote sync
+  const buildRemoteState = useCallback((): RemoteSyncState => {
+    const s = settingsRef.current;
+    return {
+      title: activeDocRef.current?.title ?? '提詞模式',
+      content: activeDocRef.current?.content ?? '',
+      cursor: cursorRef.current,
+      speakableCount: parsedRef.current.speakableCount,
+      mode: modeRef.current,
+      isRunning: isRunningRef.current,
+      speechStatus: speechStatusRef.current,
+      fontSize: s.fontSize,
+      autoScrollSpeed: s.autoScrollSpeed,
+      mirrorHorizontal: s.mirrorHorizontal,
+      mirrorVertical: s.mirrorVertical,
+      contentWidth: s.contentWidth,
+      guideLinePosition: s.guideLinePosition,
+      elapsedSec: elapsedSecRef.current,
+      liveTranscript: liveTranscriptRef.current,
+    };
+  }, []);
+
+  const handleRemoteCommandRef = useRef<(cmd: RemoteCommand) => void>(() => {});
+  handleRemoteCommandRef.current = (cmd: RemoteCommand) => {
+    switch (cmd.type) {
+      case 'toggle-play':
+        togglePlayPause();
+        break;
+      case 'set-mode':
+        handleModeChange(cmd.mode);
+        break;
+      case 'jump-token':
+        jumpToToken(cmd.tokenIndex);
+        break;
+      case 'nudge-cursor':
+        jumpToToken(cursorRef.current + cmd.delta);
+        break;
+      case 'reset':
+        handleReset();
+        break;
+      case 'update-settings':
+        updateSettings(cmd.patch);
+        break;
+      case 'update-script': {
+        const doc = activeDocRef.current;
+        if (doc) {
+          updateScript(doc.id, {
+            title: cmd.title !== undefined ? cmd.title : doc.title,
+            content: cmd.content,
+          });
+        }
+        break;
+      }
+      case 'request-state':
+        remoteHostRef.current?.broadcastState(buildRemoteState());
+        break;
+    }
+  };
+
+  const startRemoteHost = useCallback(() => {
+    remoteHostRef.current?.destroy();
+    const host = new RemoteHostSession({
+      onStatusChange: (status, count, msg) => {
+        setRemoteStatus(status);
+        setRemoteConnectedCount(count);
+        setRemoteStatusMsg(msg ?? '');
+      },
+      onCommand: (cmd) => handleRemoteCommandRef.current(cmd),
+      getLatestState: buildRemoteState,
+    });
+    remoteHostRef.current = host;
+    setRemoteRoomCode(host.roomCode);
+  }, [buildRemoteState]);
+
+  const stopRemoteHost = useCallback(() => {
+    remoteHostRef.current?.destroy();
+    remoteHostRef.current = null;
+    setRemoteRoomCode('');
+    setRemoteStatus('idle');
+    setRemoteConnectedCount(0);
+    setRemoteStatusMsg('');
+  }, []);
+
+  const openRemoteModal = useCallback(() => {
+    if (!remoteHostRef.current) {
+      startRemoteHost();
+    }
+    setRemoteModalOpen(true);
+  }, [startRemoteHost]);
+
+  // Broadcast state updates to connected phone remotes whenever key state changes
+  useEffect(() => {
+    if (!remoteHostRef.current || remoteConnectedCount === 0) return;
+    remoteHostRef.current.broadcastState(buildRemoteState());
+  }, [
+    remoteConnectedCount,
+    activeDoc?.title,
+    activeDoc?.content,
+    cursor,
+    mode,
+    isRunning,
+    speechStatus,
+    settings.fontSize,
+    settings.autoScrollSpeed,
+    settings.mirrorHorizontal,
+    settings.mirrorVertical,
+    settings.contentWidth,
+    settings.guideLinePosition,
+    elapsedSec,
+    liveTranscript,
+    buildRemoteState,
+  ]);
 
   const toggleFullscreen = useCallback(async () => {
     if (!document.fullscreenElement) {
@@ -474,11 +723,24 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         return;
       }
 
-      if (e.code === 'Space') {
+      if (
+        e.code === 'Space' ||
+        e.key === 'b' ||
+        e.key === 'B' ||
+        e.key === '.' ||
+        e.key === 'F5' ||
+        e.key === 'MediaPlayPause'
+      ) {
         e.preventDefault();
         togglePlayPause();
       } else if (e.key === 'Escape') {
-        if (settingsOpen) {
+        if (countdownRef.current !== null) {
+          cancelCountdown();
+        } else if (remoteModalOpen) {
+          setRemoteModalOpen(false);
+        } else if (chaptersOpen) {
+          setChaptersOpen(false);
+        } else if (settingsOpen) {
           setSettingsOpen(false);
         } else if (simOpen) {
           setSimOpen(false);
@@ -495,7 +757,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         toggleFullscreen();
-      } else if (e.key === 'ArrowDown') {
+      } else if (e.key === '[') {
+        e.preventDefault();
+        jumpRelativeChapter(-1);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        jumpRelativeChapter(1);
+      } else if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === 'ArrowRight') {
         e.preventDefault();
         if (modeRef.current === 'auto') {
           updateSettings({
@@ -504,7 +772,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         } else {
           jumpToToken(cursorRef.current + 12);
         }
-      } else if (e.key === 'ArrowUp') {
+      } else if (
+        e.key === 'ArrowUp' ||
+        e.key === 'PageUp' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'Backspace'
+      ) {
         e.preventDefault();
         if (modeRef.current === 'auto') {
           updateSettings({
@@ -520,6 +793,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     togglePlayPause,
+    cancelCountdown,
+    remoteModalOpen,
+    chaptersOpen,
     settingsOpen,
     simOpen,
     stopVoiceTracking,
@@ -528,6 +804,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     updateSettings,
     toggleFullscreen,
     jumpToToken,
+    jumpRelativeChapter,
   ]);
 
   const theme = THEME_STYLES[settings.theme];
@@ -705,6 +982,69 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
           <button
             type="button"
+            onClick={openRemoteModal}
+            title="手機遠端遙控 (QR Code 配對)"
+            className={`relative flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
+              remoteConnectedCount > 0
+                ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/50'
+                : remoteRoomCode
+                ? 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/40'
+                : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
+            }`}
+          >
+            <Smartphone className="h-4 w-4" />
+            <span className="hidden lg:inline">遙控</span>
+            {remoteConnectedCount > 0 && (
+              <span className="font-mono-num rounded bg-emerald-400/20 px-1 text-[10px] font-bold text-emerald-200">
+                {remoteConnectedCount}
+              </span>
+            )}
+          </button>
+
+          {parsed.chapters.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setChaptersOpen((v) => !v)}
+                title="段落書籤快速跳轉 ([ / ])"
+                className={`flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
+                  chaptersOpen
+                    ? 'bg-cyan-500/20 text-cyan-300 ring-cyan-400/40'
+                    : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
+                }`}
+              >
+                <Bookmark className="h-4 w-4" />
+                <span className="hidden xl:inline">章節</span>
+              </button>
+
+              {chaptersOpen && (
+                <div className="absolute right-0 top-full z-40 mt-2 w-60 rounded-xl border border-white/10 bg-[#11151d]/95 p-2 shadow-2xl backdrop-blur-md">
+                  <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    段落書籤（NG 快速重唸）
+                  </div>
+                  <div className="mt-1 max-h-64 space-y-1 overflow-y-auto">
+                    {parsed.chapters.map((ch) => (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => {
+                          jumpToToken(ch.targetTokenIndex);
+                          setChaptersOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 transition hover:bg-cyan-500/15 hover:text-cyan-200 cursor-pointer"
+                      >
+                        <Bookmark className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                        <span className="truncate">{ch.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
             onClick={() =>
               updateSettings({ mirrorHorizontal: !settings.mirrorHorizontal })
             }
@@ -847,6 +1187,20 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                   <p key={para.index} className="mb-[0.6em] break-words">
                     {para.segments.map((seg) => {
                       const targetToken = segmentTargetIndex.get(seg.id) ?? 0;
+
+                      if (seg.kind === 'chapter') {
+                        return (
+                          <span
+                            key={seg.id}
+                            onClick={() => jumpToToken(targetToken)}
+                            title="點擊從此段落開頭繼續跟隨"
+                            className="my-2 inline-flex cursor-pointer items-center gap-2 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1 align-middle text-[0.55em] font-bold tracking-normal text-cyan-300 transition hover:bg-cyan-500/25"
+                          >
+                            <Bookmark className="h-[0.95em] w-[0.95em]" />
+                            {seg.text}
+                          </span>
+                        );
+                      }
 
                       if (seg.kind === 'cue') {
                         return (
@@ -1009,6 +1363,35 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           <span>歸零</span>
         </div>
       </footer>
+
+      {/* 3-2-1 Countdown Overlay */}
+      {countdownRemaining !== null && (
+        <div
+          onClick={startPlaybackImmediately}
+          className="fixed inset-0 z-40 flex flex-col items-center justify-center bg-black/75 backdrop-blur-xs cursor-pointer"
+        >
+          <div className="flex h-44 w-44 items-center justify-center rounded-full border-4 border-cyan-400/70 bg-cyan-500/15 shadow-[0_0_60px_rgba(34,211,238,0.35)]">
+            <span className="font-mono-num text-8xl font-extrabold text-cyan-200">
+              {countdownRemaining}
+            </span>
+          </div>
+          <p className="mt-5 text-sm font-medium text-slate-200">
+            準備看鏡頭… 點擊畫面或按 Space 立即開始 · 按 Esc 取消
+          </p>
+        </div>
+      )}
+
+      {/* Remote Pairing QR Modal */}
+      <RemotePairingModal
+        open={remoteModalOpen}
+        onClose={() => setRemoteModalOpen(false)}
+        roomCode={remoteRoomCode}
+        status={remoteStatus}
+        connectedCount={remoteConnectedCount}
+        statusMessage={remoteStatusMsg}
+        onRestartSession={startRemoteHost}
+        onStopSession={stopRemoteHost}
+      />
 
       {/* Settings Slide-over */}
       <SettingsDrawer

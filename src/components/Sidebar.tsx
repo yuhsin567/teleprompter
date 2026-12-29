@@ -1,9 +1,11 @@
 import React, { useRef } from 'react';
 import {
   Copy,
+  Download,
   FileText,
   Plus,
   Radio,
+  Smartphone,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -17,7 +19,11 @@ function formatDuration(tokenCount: number, wpm: number): string {
   return mins > 0 ? `${mins} 分 ${secs.toString().padStart(2, '0')} 秒` : `${secs} 秒`;
 }
 
-export const Sidebar: React.FC = () => {
+interface SidebarProps {
+  onOpenRemote: () => void;
+}
+
+export const Sidebar: React.FC<SidebarProps> = ({ onOpenRemote }) => {
   const scripts = useTeleprompterStore((s) => s.scripts);
   const activeScriptId = useTeleprompterStore((s) => s.activeScriptId);
   const wpm = useTeleprompterStore((s) => s.settings.wordsPerMinute);
@@ -34,11 +40,50 @@ export const Sidebar: React.FC = () => {
     const reader = new FileReader();
     reader.onload = () => {
       const text = typeof reader.result === 'string' ? reader.result : '';
-      const baseName = file.name.replace(/\.(txt|md|markdown)$/i, '');
+      if (file.name.toLowerCase().endsWith('.json')) {
+        try {
+          const parsed = JSON.parse(text) as {
+            scripts?: Array<{ title?: string; content?: string }>;
+          };
+          if (Array.isArray(parsed.scripts)) {
+            for (const item of [...parsed.scripts].reverse()) {
+              if (typeof item.content === 'string') {
+                createScript(
+                  typeof item.title === 'string' && item.title.trim()
+                    ? item.title.trim()
+                    : '匯入的講稿',
+                  item.content
+                );
+              }
+            }
+            return;
+          }
+        } catch {
+          // Fall through to plain text import
+        }
+      }
+      const baseName = file.name.replace(/\.(txt|md|markdown|json)$/i, '');
       createScript(baseName || '匯入的講稿', text);
     };
     reader.readAsText(file, 'utf-8');
     e.target.value = '';
+  };
+
+  const handleExportBackup = () => {
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      scripts: scripts.map((s) => ({ title: s.title, content: s.content })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `flowprompt-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -67,7 +112,7 @@ export const Sidebar: React.FC = () => {
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          title="匯入 .txt 或 .md 檔案"
+          title="匯入 .txt、.md 或全部講稿備份 .json"
           className="flex items-center justify-center gap-1 rounded-lg bg-white/5 px-3 py-2 text-xs font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 cursor-pointer"
         >
           <Upload className="h-3.5 w-3.5" />
@@ -76,7 +121,7 @@ export const Sidebar: React.FC = () => {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".txt,.md,.markdown"
+          accept=".txt,.md,.markdown,.json"
           onChange={handleImportFile}
           className="hidden"
         />
@@ -149,9 +194,28 @@ export const Sidebar: React.FC = () => {
         })}
       </div>
 
-      {/* Footer note */}
-      <div className="border-t border-white/10 px-4 py-3 text-[11px] leading-relaxed text-slate-500">
-        所有講稿皆自動儲存在本機瀏覽器中。建議使用 <span className="text-slate-300">Chrome / Edge</span> 獲得最佳語音跟隨體驗。
+      {/* Footer actions & note */}
+      <div className="space-y-2 border-t border-white/10 px-3 py-3">
+        <button
+          type="button"
+          onClick={onOpenRemote}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-white/5 px-3 py-2 text-xs font-medium text-slate-200 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-cyan-300 cursor-pointer"
+        >
+          <Smartphone className="h-3.5 w-3.5 text-cyan-400" />
+          以此裝置當作手機遙控器
+        </button>
+        <button
+          type="button"
+          onClick={handleExportBackup}
+          title="打包所有講稿為 .json 檔，方便在 Safari 與桌面 PWA 之間轉移"
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-white/5 px-3 py-1.5 text-[11px] font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-emerald-300 cursor-pointer"
+        >
+          <Download className="h-3.5 w-3.5 text-emerald-400" />
+          匯出全部講稿備份 (.json)
+        </button>
+        <p className="px-1 text-[11px] leading-relaxed text-slate-500">
+          提醒：iPad Safari 與主畫面 PWA 儲存空間彼此獨立，可用備份檔一鍵轉移講稿。
+        </p>
       </div>
     </aside>
   );

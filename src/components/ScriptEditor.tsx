@@ -1,13 +1,16 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   Clock,
   Download,
   Mic,
+  QrCode,
   Sparkles,
   Type,
 } from 'lucide-react';
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import { parseScript } from '../engine/tokenizer';
+import { ShareScriptModal } from './ShareScriptModal';
 
 interface ScriptEditorProps {
   onStartPrompter: () => void;
@@ -22,6 +25,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
   const updateScript = useTeleprompterStore((s) => s.updateScript);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [shareOpen, setShareOpen] = useState(false);
 
   const activeDoc = useMemo(
     () => scripts.find((s) => s.id === activeScriptId) ?? scripts[0],
@@ -29,7 +33,9 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
   );
 
   const stats = useMemo(() => {
-    if (!activeDoc) return { speakableCount: 0, cueCount: 0, durationLabel: '0 秒' };
+    if (!activeDoc) {
+      return { speakableCount: 0, cueCount: 0, chapterCount: 0, durationLabel: '0 秒' };
+    }
     const parsed = parseScript(activeDoc.content);
     let cueCount = 0;
     for (const p of parsed.paragraphs) {
@@ -46,6 +52,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
     return {
       speakableCount: parsed.speakableCount,
       cueCount,
+      chapterCount: parsed.chapters.length,
       durationLabel,
     };
   }, [activeDoc, wpm]);
@@ -103,6 +110,12 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
               <Clock className="h-3.5 w-3.5 text-emerald-400" />
               預估講時 <span className="font-mono-num text-slate-200">{stats.durationLabel}</span>
             </span>
+            {stats.chapterCount > 0 && (
+              <span className="flex items-center gap-1.5 text-cyan-300/90">
+                <Bookmark className="h-3.5 w-3.5" />
+                {stats.chapterCount} 個段落書籤
+              </span>
+            )}
             {stats.cueCount > 0 && (
               <span className="flex items-center gap-1.5 text-amber-300/90">
                 <Sparkles className="h-3.5 w-3.5" />
@@ -112,7 +125,17 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShareOpen(true)}
+            title="產生 QR Code 或連結傳送給 iPad"
+            className="flex items-center gap-1.5 rounded-xl bg-emerald-500/15 px-3.5 py-2.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-400/30 transition hover:bg-emerald-500/25 cursor-pointer"
+          >
+            <QrCode className="h-4 w-4" />
+            傳送到 iPad
+          </button>
+
           <button
             type="button"
             onClick={handleExport}
@@ -134,9 +157,16 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
         </div>
       </header>
 
-      {/* Cue helper strip */}
+      {/* Cue & Chapter helper strip */}
       <div className="flex flex-wrap items-center gap-2 border-b border-white/5 bg-[#0e1117]/70 px-6 py-2.5">
-        <span className="text-[11px] font-medium text-slate-400">快速插入舞台指示：</span>
+        <span className="text-[11px] font-medium text-slate-400">快速插入：</span>
+        <button
+          type="button"
+          onClick={() => insertCue('\n## 新段落標題\n')}
+          className="rounded-md bg-cyan-500/15 px-2 py-1 text-[11px] font-medium text-cyan-300 ring-1 ring-cyan-400/30 transition hover:bg-cyan-500/25 cursor-pointer"
+        >
+          ## 段落書籤
+        </button>
         {QUICK_CUES.map((cue) => (
           <button
             key={cue}
@@ -148,8 +178,8 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
           </button>
         ))}
         <span className="ml-auto hidden text-[11px] text-slate-500 xl:inline">
-          使用 <code className="rounded bg-white/5 px-1 text-amber-300">[...]</code> 或{' '}
-          <code className="rounded bg-white/5 px-1 text-amber-300">【...】</code> 標記的文字不會影響語音追蹤
+          <code className="rounded bg-white/5 px-1 text-cyan-300">## 標題</code> 可設為 NG 跳段書籤，
+          <code className="ml-1 rounded bg-white/5 px-1 text-amber-300">[...]</code> 會自動略過比對
         </span>
       </div>
 
@@ -164,6 +194,12 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({ onStartPrompter }) =
           spellCheck={false}
         />
       </div>
+      <ShareScriptModal
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        title={activeDoc.title}
+        content={activeDoc.content}
+      />
     </main>
   );
 };

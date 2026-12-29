@@ -3,6 +3,7 @@ import type {
   DisplaySegment,
   ParsedParagraph,
   ParsedScript,
+  ScriptChapter,
   SpeakableToken,
 } from '../types/teleprompter';
 
@@ -121,6 +122,7 @@ export function parseScript(rawText: string): ParsedScript {
   const lines = rawText.replace(/\r\n/g, '\n').split('\n');
   const paragraphs: ParsedParagraph[] = [];
   const speakableTokens: SpeakableToken[] = [];
+  const chapters: ScriptChapter[] = [];
 
   // Master regex matching:
   // 1. Stage cues: [...] or 【...】
@@ -131,10 +133,28 @@ export function parseScript(rawText: string): ParsedScript {
   // 6. Any other punctuation / symbol
   const TOKEN_RE =
     /(\[[^\]\n]*\]|【[^】\n]*】)|([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])|(\d+(?:[.,]\d+)*)|([A-Za-z]+(?:['’-][A-Za-z]+)*)|(\s+)|([^\s])/g;
+  const CHAPTER_RE = /^\s*#{1,3}\s+(.+?)\s*$/;
 
   let segCounter = 0;
 
   lines.forEach((line, paragraphIndex) => {
+    const chapterMatch = CHAPTER_RE.exec(line);
+    if (chapterMatch) {
+      const title = chapterMatch[1].trim();
+      const segId = `seg-${paragraphIndex}-${segCounter++}`;
+      chapters.push({
+        id: `chapter-${paragraphIndex}`,
+        title,
+        paragraphIndex,
+        targetTokenIndex: speakableTokens.length,
+      });
+      paragraphs.push({
+        index: paragraphIndex,
+        segments: [{ id: segId, kind: 'chapter', text: title }],
+      });
+      return;
+    }
+
     const segments: DisplaySegment[] = [];
     let match: RegExpExecArray | null;
     TOKEN_RE.lastIndex = 0;
@@ -197,6 +217,7 @@ export function parseScript(rawText: string): ParsedScript {
   return {
     paragraphs,
     speakableTokens,
+    chapters,
     speakableCount: speakableTokens.length,
   };
 }

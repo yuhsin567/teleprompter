@@ -19,6 +19,9 @@ export const DEFAULT_SETTINGS: PrompterSettings = {
   showReadingGuide: true,
   dimReadText: true,
   wordsPerMinute: 220,
+  countdownSeconds: 3,
+  speechEngine: 'browser',
+  deepgramApiKey: '',
 };
 
 interface TeleprompterState {
@@ -119,6 +122,17 @@ export const useTeleprompterStore = create<TeleprompterState>()(
     }),
     {
       name: 'flowprompt-storage-v1',
+      merge: (persistedState, currentState) => {
+        const persisted = (persistedState as Partial<TeleprompterState> | undefined) ?? {};
+        return {
+          ...currentState,
+          ...persisted,
+          settings: {
+            ...DEFAULT_SETTINGS,
+            ...(persisted.settings ?? {}),
+          },
+        };
+      },
     }
   )
 );
