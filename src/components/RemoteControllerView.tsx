@@ -12,6 +12,7 @@ import {
   Mic,
   MicOff,
   Minus,
+  Monitor,
   Pause,
   Play,
   Plus,
@@ -35,6 +36,7 @@ import type { PrompterMode } from '../types/teleprompter';
 
 interface RemoteControllerViewProps {
   initialRoomCode: string;
+  onSwitchToDisplay: (roomCode: string) => void;
   onExitRemote: () => void;
 }
 
@@ -48,6 +50,7 @@ function formatClock(totalSeconds: number): string {
 
 export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
   initialRoomCode,
+  onSwitchToDisplay,
   onExitRemote,
 }) => {
   const [roomCode, setRoomCode] = useState(() => normalizeRoomCode(initialRoomCode));
@@ -161,6 +164,17 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {roomCode && (
+            <button
+              type="button"
+              onClick={() => onSwitchToDisplay(roomCode)}
+              title="切換為同步副提詞螢幕"
+              className="flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2 py-1.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-400/30 active:bg-emerald-500/25 cursor-pointer"
+            >
+              <Monitor className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">副螢幕</span>
+            </button>
+          )}
           {roomCode && (
             <button
               type="button"

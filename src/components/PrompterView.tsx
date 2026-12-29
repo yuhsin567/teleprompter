@@ -29,6 +29,7 @@ import { WebSpeechProvider, type SpeechProvider } from '../services/speechProvid
 import { DeepgramSpeechProvider } from '../services/deepgramSpeechProvider';
 import {
   AudioLevelMonitor,
+  isAppleMobileBrowser,
   listAudioInputDevices,
   type AudioInputDevice,
 } from '../services/audioMonitor';
@@ -163,11 +164,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const wakeLockRef = useRef<ScreenWakeLock | null>(null);
   const remoteHostRef = useRef<RemoteHostSession | null>(null);
   const micActiveRef = useRef(false);
+  const hasObservedMicSignalRef = useRef(false);
   const lastVoicePeakTsRef = useRef(0);
+  const speechPulseTimerRef = useRef<number | null>(null);
   const paceSamplesRef = useRef<Array<{ ts: number; cursor: number }>>([]);
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartFontRef = useRef(52);
   const pinchBadgeTimerRef = useRef<number | null>(null);
+  const lastScrollBroadcastTsRef = useRef(0);
+  const lastBroadcastRatioRef = useRef(-1);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -230,6 +235,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       }
       if (pinchBadgeTimerRef.current !== null) {
         window.clearTimeout(pinchBadgeTimerRef.current);
+      }
+      if (speechPulseTimerRef.current !== null) {
+        window.clearTimeout(speechPulseTimerRef.current);
       }
     };
   }, [refreshDevices]);
@@ -327,16 +335,33 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setIsRunning(true);
     paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
     setLiveWpm(null);
+    hasObservedMicSignalRef.current = false;
     lastVoicePeakTsRef.current = performance.now();
+
+    const useExclusiveAppleSpeech =
+      isAppleMobileBrowser() && settingsRef.current.speechEngine === 'browser';
 
     speech.start(settingsRef.current.language, {
       onResult: (evt) => {
+        // Ignore results while 3-2-1 countdown is still active
+        if (countdownRef.current !== null) return;
         if (modeRef.current === 'voice' && isRunningRef.current) {
-          // Ambient noise gate: if mic monitor is active and sound stayed below gate for >1.4s, ignore phantom ASR
+          // On iOS/iPadOS where we avoid dual getUserMedia lockups, gently animate VU bars on speech activity
+          if (useExclusiveAppleSpeech) {
+            setMicLevel(0.68);
+            if (speechPulseTimerRef.current !== null) {
+              window.clearTimeout(speechPulseTimerRef.current);
+            }
+            speechPulseTimerRef.current = window.setTimeout(() => setMicLevel(0.12), 280);
+          }
+
+          // Ambient noise gate: ONLY suppress if mic monitor is actively running AND observed real audio
           const gate = settingsRef.current.micNoiseGate;
           if (
+            !useExclusiveAppleSpeech &&
             gate > 0 &&
             micActiveRef.current &&
+            hasObservedMicSignalRef.current &&
             performance.now() - lastVoicePeakTsRef.current > 1400
           ) {
             return;
@@ -357,9 +382,20 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       },
     });
 
+    // On iPadOS/iOS Safari using native Web Speech API, avoid opening a competing getUserMedia stream
+    // that conflicts with iOS AVAudioSession on repeated start/stop toggles.
+    if (useExclusiveAppleSpeech) {
+      micActiveRef.current = false;
+      setMicLevel(0.12);
+      return;
+    }
+
     const ok = await audio.start(
       (level) => {
         setMicLevel(level);
+        if (level > 0.005) {
+          hasObservedMicSignalRef.current = true;
+        }
         if (level >= settingsRef.current.micNoiseGate) {
           lastVoicePeakTsRef.current = performance.now();
         }
@@ -376,6 +412,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     speechProviderRef.current?.stop();
     audioMonitorRef.current?.stop();
     micActiveRef.current = false;
+    hasObservedMicSignalRef.current = false;
     setMicLevel(0);
     isRunningRef.current = false;
     setIsRunning(false);
@@ -397,7 +434,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const startPlaybackImmediately = useCallback(() => {
     cancelCountdown();
     if (modeRef.current === 'voice') {
-      void startVoiceTracking();
+      if (isRunningRef.current) {
+        // Already primed during countdown on iOS/iPadOS — just flush pre-countdown buffer
+        speechProviderRef.current?.clearBufferOnly?.();
+        paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
+      } else {
+        void startVoiceTracking();
+      }
     } else if (modeRef.current === 'auto') {
       isRunningRef.current = true;
       setIsRunning(true);
@@ -416,6 +459,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     countdownRef.current = remaining;
     setCountdownRemaining(remaining);
 
+    // On iOS/iPadOS Safari, prime Web Speech API synchronously inside the user's tap gesture
+    // so the 3-2-1 timer never loses microphone permission; results are muted until countdown hits 0.
+    if (modeRef.current === 'voice' && isAppleMobileBrowser()) {
+      void startVoiceTracking();
+    }
+
     countdownTimerRef.current = window.setInterval(() => {
       remaining -= 1;
       if (remaining <= 0) {
@@ -425,7 +474,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         setCountdownRemaining(remaining);
       }
     }, 1000);
-  }, [cancelCountdown, startPlaybackImmediately]);
+  }, [cancelCountdown, startPlaybackImmediately, startVoiceTracking]);
 
   const togglePlayPause = useCallback(() => {
     if (countdownRef.current !== null) {
@@ -526,9 +575,16 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     [jumpToToken]
   );
 
-  // Build snapshot of state for Phone Remote sync
+  // Build snapshot of state for Phone Remote & Multi-iPad Mirror Display sync
   const buildRemoteState = useCallback((): RemoteSyncState => {
     const s = settingsRef.current;
+    const container = scrollRef.current;
+    const maxScroll = container
+      ? Math.max(0, container.scrollHeight - container.clientHeight)
+      : 0;
+    const scrollRatio =
+      container && maxScroll > 0 ? Math.max(0, Math.min(1, container.scrollTop / maxScroll)) : 0;
+
     return {
       title: activeDocRef.current?.title ?? '提詞模式',
       content: activeDocRef.current?.content ?? '',
@@ -538,11 +594,17 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       isRunning: isRunningRef.current,
       speechStatus: speechStatusRef.current,
       fontSize: s.fontSize,
+      lineHeight: s.lineHeight,
       autoScrollSpeed: s.autoScrollSpeed,
       mirrorHorizontal: s.mirrorHorizontal,
       mirrorVertical: s.mirrorVertical,
       contentWidth: s.contentWidth,
       guideLinePosition: s.guideLinePosition,
+      theme: s.theme,
+      showReadingGuide: s.showReadingGuide,
+      dimReadText: s.dimReadText,
+      scrollLeadLines: s.scrollLeadLines,
+      scrollRatio,
       elapsedSec: elapsedSecRef.current,
       liveTranscript: liveTranscriptRef.current,
     };
@@ -616,7 +678,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setRemoteModalOpen(true);
   }, [startRemoteHost]);
 
-  // Broadcast state updates to connected phone remotes whenever key state changes
+  // Broadcast state updates to connected phone remotes & secondary iPads whenever key state changes
   useEffect(() => {
     if (!remoteHostRef.current || remoteConnectedCount === 0) return;
     remoteHostRef.current.broadcastState(buildRemoteState());
@@ -629,11 +691,16 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     isRunning,
     speechStatus,
     settings.fontSize,
+    settings.lineHeight,
     settings.autoScrollSpeed,
     settings.mirrorHorizontal,
     settings.mirrorVertical,
     settings.contentWidth,
     settings.guideLinePosition,
+    settings.theme,
+    settings.showReadingGuide,
+    settings.dimReadText,
+    settings.scrollLeadLines,
     elapsedSec,
     liveTranscript,
     buildRemoteState,
@@ -758,6 +825,21 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             setIsRunning(false);
           }
         }
+
+        // In auto/manual modes, broadcast scrollRatio (~12 Hz) so secondary iPads stay in lockstep
+        if (
+          remoteHostRef.current &&
+          currentMode !== 'voice' &&
+          now - lastScrollBroadcastTsRef.current >= 80
+        ) {
+          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+          const ratio = maxScroll > 0 ? container.scrollTop / maxScroll : 0;
+          if (Math.abs(ratio - lastBroadcastRatioRef.current) > 0.002) {
+            lastBroadcastRatioRef.current = ratio;
+            lastScrollBroadcastTsRef.current = now;
+            remoteHostRef.current.broadcastState(buildRemoteState());
+          }
+        }
       }
 
       rafId = window.requestAnimationFrame(frame);
@@ -793,6 +875,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       } else if (e.key === 'Escape') {
         if (countdownRef.current !== null) {
           cancelCountdown();
+          if (modeRef.current === 'voice' && isRunningRef.current) {
+            stopVoiceTracking();
+          }
         } else if (cleanMode) {
           setCleanMode(false);
         } else if (remoteModalOpen) {
@@ -1115,7 +1200,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           <button
             type="button"
             onClick={openRemoteModal}
-            title="手機遠端遙控 (QR Code 配對)"
+            title="多機連線：手機遙控與副 iPad 同步螢幕"
             className={`relative flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
               remoteConnectedCount > 0
                 ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/50'
@@ -1125,7 +1210,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             }`}
           >
             <Smartphone className="h-4 w-4" />
-            <span className="hidden lg:inline">遙控</span>
+            <span className="hidden lg:inline">多機</span>
             {remoteConnectedCount > 0 && (
               <span className="font-mono-num rounded bg-emerald-400/20 px-1 text-[10px] font-bold text-emerald-200">
                 {remoteConnectedCount}

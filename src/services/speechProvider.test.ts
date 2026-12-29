@@ -98,4 +98,37 @@ describe('WebSpeechProvider.resetContext', () => {
 
     provider.stop();
   });
+
+  it('aborts cleanly on stop and recovers cleanly on rapid stop/start toggle', async () => {
+    vi.useFakeTimers();
+    try {
+      const provider = new WebSpeechProvider();
+      const received: string[] = [];
+
+      provider.start('zh-TW', {
+        onResult: (evt) => received.push(evt.combinedTranscript),
+        onStatusChange: () => {},
+      });
+      const first = MockSpeechRecognition.instances[0];
+      provider.stop();
+      expect(first.aborted).toBe(true);
+
+      // Immediate rapid restart (common iPad toggle pattern)
+      provider.start('zh-TW', {
+        onResult: (evt) => received.push(evt.combinedTranscript),
+        onStatusChange: () => {},
+      });
+      vi.advanceTimersByTime(200);
+
+      expect(MockSpeechRecognition.instances).toHaveLength(2);
+      const second = MockSpeechRecognition.instances[1];
+      expect(second.started).toBe(true);
+
+      second.emitResult('測試重啟收音正常', false);
+      expect(received).toEqual(['測試重啟收音正常']);
+      provider.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

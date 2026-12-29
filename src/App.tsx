@@ -4,23 +4,31 @@ import { Sidebar } from './components/Sidebar';
 import { ScriptEditor } from './components/ScriptEditor';
 import { PrompterView } from './components/PrompterView';
 import { RemoteControllerView } from './components/RemoteControllerView';
+import { MirrorDisplayView } from './components/MirrorDisplayView';
 import { parseScriptFromHash } from './services/scriptShare';
 import { receiveScriptViaP2P } from './services/remoteSync';
 import { useTeleprompterStore } from './store/useTeleprompterStore';
 
-function getInitialRemoteCode(): { active: boolean; code: string } {
-  if (typeof window === 'undefined') return { active: false, code: '' };
+type PairedViewMode = 'none' | 'remote' | 'display';
+
+function getInitialPairedView(): { mode: PairedViewMode; code: string } {
+  if (typeof window === 'undefined') return { mode: 'none', code: '' };
   const params = new URLSearchParams(window.location.search);
-  if (!params.has('remote')) return { active: false, code: '' };
-  return { active: true, code: params.get('remote') ?? '' };
+  if (params.has('display')) {
+    return { mode: 'display', code: params.get('display') ?? '' };
+  }
+  if (params.has('remote')) {
+    return { mode: 'remote', code: params.get('remote') ?? '' };
+  }
+  return { mode: 'none', code: '' };
 }
 
 export const App: React.FC = () => {
-  const initialRemote = getInitialRemoteCode();
+  const initialPaired = getInitialPairedView();
   const [inPrompter, setInPrompter] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [remoteMode, setRemoteMode] = useState(initialRemote.active);
-  const [remoteRoomCode, setRemoteRoomCode] = useState(initialRemote.code);
+  const [pairedMode, setPairedMode] = useState<PairedViewMode>(initialPaired.mode);
+  const [pairedRoomCode, setPairedRoomCode] = useState(initialPaired.code);
   const [importToast, setImportToast] = useState('');
 
   const createScript = useTeleprompterStore((s) => s.createScript);
@@ -45,7 +53,7 @@ export const App: React.FC = () => {
       );
       if (decoded) {
         createScript(decoded.title, decoded.content);
-        setRemoteMode(false);
+        setPairedMode('none');
         setImportToast(`已自動匯入講稿：《${decoded.title}》`);
         window.setTimeout(() => setImportToast(''), 4200);
       }
@@ -57,13 +65,17 @@ export const App: React.FC = () => {
       if (!code) return;
       params.delete('receive');
       const nextSearch = params.toString() ? `?${params.toString()}` : '';
-      window.history.replaceState(null, '', window.location.pathname + nextSearch + window.location.hash);
+      window.history.replaceState(
+        null,
+        '',
+        window.location.pathname + nextSearch + window.location.hash
+      );
 
       setImportToast('正在透過 P2P 接收完整講稿…');
       const payload = await receiveScriptViaP2P(code);
       if (payload) {
         createScript(payload.title, payload.content);
-        setRemoteMode(false);
+        setPairedMode('none');
         setImportToast(`已接收完整長稿：《${payload.title}》`);
       } else {
         setImportToast('接收講稿逾時，請確認傳送端 QR 視窗仍保持開啟');
@@ -77,19 +89,37 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('hashchange', checkHashImport);
   }, [createScript]);
 
-  const exitRemoteMode = () => {
-    setRemoteMode(false);
-    setRemoteRoomCode('');
+  const exitPairedMode = () => {
+    setPairedMode('none');
+    setPairedRoomCode('');
     const url = new URL(window.location.href);
     url.searchParams.delete('remote');
+    url.searchParams.delete('display');
     window.history.replaceState(null, '', url.pathname + url.search + url.hash);
   };
 
-  if (remoteMode) {
+  if (pairedMode === 'remote') {
     return (
       <RemoteControllerView
-        initialRoomCode={remoteRoomCode}
-        onExitRemote={exitRemoteMode}
+        initialRoomCode={pairedRoomCode}
+        onSwitchToDisplay={(code) => {
+          setPairedRoomCode(code);
+          setPairedMode('display');
+        }}
+        onExitRemote={exitPairedMode}
+      />
+    );
+  }
+
+  if (pairedMode === 'display') {
+    return (
+      <MirrorDisplayView
+        initialRoomCode={pairedRoomCode}
+        onSwitchToRemote={(code) => {
+          setPairedRoomCode(code);
+          setPairedMode('remote');
+        }}
+        onExit={exitPairedMode}
       />
     );
   }
@@ -105,8 +135,13 @@ export const App: React.FC = () => {
         onCloseMobile={() => setMobileMenuOpen(false)}
         onOpenRemote={() => {
           setMobileMenuOpen(false);
-          setRemoteRoomCode('');
-          setRemoteMode(true);
+          setPairedRoomCode('');
+          setPairedMode('remote');
+        }}
+        onOpenMirrorDisplay={() => {
+          setMobileMenuOpen(false);
+          setPairedRoomCode('');
+          setPairedMode('display');
         }}
       />
       <ScriptEditor

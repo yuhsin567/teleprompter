@@ -24,6 +24,15 @@ export async function listAudioInputDevices(): Promise<AudioInputDevice[]> {
   }
 }
 
+export function isAppleMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPad|iPhone|iPod/.test(ua);
+  const isIPadOSDesktopUA =
+    navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1;
+  return isIOS || isIPadOSDesktopUA;
+}
+
 /**
  * Lightweight Web Audio API microphone volume monitor for real-time VU meter feedback.
  */
@@ -34,12 +43,14 @@ export class AudioLevelMonitor {
   private dataArray: Uint8Array<ArrayBuffer> | null = null;
   private rafId: number | null = null;
   private smoothedLevel = 0;
+  private startGen = 0;
 
   async start(
     onLevel: (level: number) => void,
     deviceId?: string
   ): Promise<boolean> {
     this.stop();
+    const gen = ++this.startGen;
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       return false;
@@ -59,11 +70,29 @@ export class AudioLevelMonitor {
             autoGainControl: true,
           };
 
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.audioCtx = new AudioCtx();
-      const source = this.audioCtx.createMediaStreamSource(this.stream);
-      this.analyser = this.audioCtx.createAnalyser();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      // Abort cleanly if stop() or another start() happened while awaiting permission
+      if (this.startGen !== gen) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
+      this.stream = stream;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const audioCtx = new AudioCtx();
+      this.audioCtx = audioCtx;
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume().catch(() => {});
+      }
+      if (this.startGen !== gen) {
+        this.stop();
+        return false;
+      }
+
+      const source = audioCtx.createMediaStreamSource(stream);
+      this.analyser = audioCtx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.65;
       source.connect(this.analyser);
@@ -71,7 +100,7 @@ export class AudioLevelMonitor {
       this.dataArray = new Uint8Array(new ArrayBuffer(this.analyser.fftSize));
 
       const tick = () => {
-        if (!this.analyser || !this.dataArray) return;
+        if (this.startGen !== gen || !this.analyser || !this.dataArray) return;
         this.analyser.getByteTimeDomainData(this.dataArray);
 
         let sumSq = 0;
@@ -89,7 +118,7 @@ export class AudioLevelMonitor {
       };
 
       this.rafId = window.requestAnimationFrame(tick);
-      return true;
+      return audioCtx.state === 'running';
     } catch {
       this.stop();
       return false;
@@ -97,6 +126,7 @@ export class AudioLevelMonitor {
   }
 
   stop(): void {
+    this.startGen += 1;
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;

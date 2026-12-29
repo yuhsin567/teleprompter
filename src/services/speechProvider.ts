@@ -10,6 +10,7 @@ export interface SpeechProvider {
   start(language: SpeechLanguage, callbacks: SpeechProviderCallbacks): void;
   stop(): void;
   resetContext(): void;
+  clearBufferOnly?(): void;
   setLanguage(language: SpeechLanguage): void;
 }
 
@@ -111,8 +112,10 @@ export class WebSpeechProvider implements SpeechProvider {
   private language: SpeechLanguage = 'zh-TW';
   private callbacks: SpeechProviderCallbacks | null = null;
   private reconnectTimer: number | null = null;
+  private startWatchdogTimer: number | null = null;
   private recentFinalChunks: string[] = [];
   private sessionGen = 0;
+  private lastStopTs = 0;
 
   isSupported(): boolean {
     return getSpeechRecognitionCtor() !== null;
@@ -141,29 +144,72 @@ export class WebSpeechProvider implements SpeechProvider {
     this.shouldListen = true;
     this.sessionGen += 1;
     this.recentFinalChunks = [];
-    this.createAndStart();
+    this.clearTimers();
+
+    // Ensure any previous recognizer instance is cleanly aborted before starting anew
+    if (this.recognition) {
+      const oldRec = this.recognition;
+      this.recognition = null;
+      oldRec.onstart = null;
+      oldRec.onresult = null;
+      oldRec.onerror = null;
+      oldRec.onend = null;
+      try {
+        oldRec.abort();
+      } catch {
+        // Ignore
+      }
+    }
+
+    // If toggled OFF -> ON rapidly on iOS/iPadOS Safari, give AVAudioSession a brief moment to release
+    const sinceStop = performance.now() - this.lastStopTs;
+    const gen = this.sessionGen;
+    if (this.lastStopTs > 0 && sinceStop < 160) {
+      this.reconnectTimer = window.setTimeout(() => {
+        if (this.shouldListen && this.sessionGen === gen) {
+          this.createAndStart();
+        }
+      }, Math.max(40, 160 - sinceStop));
+    } else {
+      this.createAndStart();
+    }
   }
 
   stop(): void {
     this.shouldListen = false;
     this.sessionGen += 1;
+    this.lastStopTs = performance.now();
+    this.clearTimers();
+    if (this.recognition) {
+      const oldRec = this.recognition;
+      this.recognition = null;
+      try {
+        oldRec.onstart = null;
+        oldRec.onend = null;
+        oldRec.onerror = null;
+        oldRec.onresult = null;
+        // abort() releases iOS/iPadOS hardware mic immediately (unlike stop() which lingers waiting for cloud finalization)
+        oldRec.abort();
+      } catch {
+        // Ignore stop errors if already stopped
+      }
+    }
+    this.callbacks?.onStatusChange('idle');
+  }
+
+  clearBufferOnly(): void {
+    this.recentFinalChunks = [];
+  }
+
+  private clearTimers(): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.recognition) {
-      try {
-        this.recognition.onstart = null;
-        this.recognition.onend = null;
-        this.recognition.onerror = null;
-        this.recognition.onresult = null;
-        this.recognition.stop();
-      } catch {
-        // Ignore stop errors if already stopped
-      }
-      this.recognition = null;
+    if (this.startWatchdogTimer !== null) {
+      window.clearTimeout(this.startWatchdogTimer);
+      this.startWatchdogTimer = null;
     }
-    this.callbacks?.onStatusChange('idle');
   }
 
   /**
@@ -228,10 +274,7 @@ export class WebSpeechProvider implements SpeechProvider {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor || !this.shouldListen) return;
 
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearTimers();
 
     const gen = this.sessionGen;
     const rec = new Ctor();
@@ -240,8 +283,15 @@ export class WebSpeechProvider implements SpeechProvider {
     rec.maxAlternatives = 1;
     rec.lang = this.language;
 
+    let started = false;
+
     rec.onstart = () => {
       if (!this.shouldListen || this.sessionGen !== gen) return;
+      started = true;
+      if (this.startWatchdogTimer !== null) {
+        window.clearTimeout(this.startWatchdogTimer);
+        this.startWatchdogTimer = null;
+      }
       this.callbacks?.onStatusChange('listening');
     };
 
@@ -306,13 +356,31 @@ export class WebSpeechProvider implements SpeechProvider {
     this.recognition = rec;
     try {
       rec.start();
+      // Watchdog: if iOS/iPadOS Safari silently fails to emit onstart after rapid toggle, retry once cleanly
+      this.startWatchdogTimer = window.setTimeout(() => {
+        if (!started && this.shouldListen && this.sessionGen === gen) {
+          try {
+            rec.onstart = null;
+            rec.onresult = null;
+            rec.onerror = null;
+            rec.onend = null;
+            rec.abort();
+          } catch {
+            // Ignore
+          }
+          if (this.recognition === rec) {
+            this.recognition = null;
+          }
+          this.createAndStart();
+        }
+      }, 2400);
     } catch {
       // Occasionally throws InvalidStateError if rapid restart; retry shortly
       this.reconnectTimer = window.setTimeout(() => {
         if (this.shouldListen && this.sessionGen === gen) {
           this.createAndStart();
         }
-      }, 180);
+      }, 220);
     }
   }
 }

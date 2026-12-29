@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   Check,
   Copy,
+  Monitor,
   PowerOff,
   RefreshCw,
   Smartphone,
@@ -10,7 +11,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { buildRemoteUrl } from '../services/remoteSync';
+import { buildMirrorDisplayUrl, buildRemoteUrl } from '../services/remoteSync';
 import type { RemoteConnectionStatus } from '../types/remote';
 
 interface RemotePairingModalProps {
@@ -34,15 +35,20 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
   onRestartSession,
   onStopSession,
 }) => {
+  const [targetRole, setTargetRole] = useState<'remote' | 'display'>('remote');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copied, setCopied] = useState(false);
 
-  const remoteUrl = roomCode ? buildRemoteUrl(roomCode) : '';
+  const targetUrl = roomCode
+    ? targetRole === 'display'
+      ? buildMirrorDisplayUrl(roomCode)
+      : buildRemoteUrl(roomCode)
+    : '';
 
   useEffect(() => {
-    if (!open || !remoteUrl) return;
+    if (!open || !targetUrl) return;
     let active = true;
-    QRCode.toDataURL(remoteUrl, {
+    QRCode.toDataURL(targetUrl, {
       width: 220,
       margin: 2,
       color: {
@@ -59,14 +65,14 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
     return () => {
       active = false;
     };
-  }, [open, remoteUrl]);
+  }, [open, targetUrl]);
 
   if (!open) return null;
 
   const handleCopy = async () => {
-    if (!remoteUrl) return;
+    if (!targetUrl) return;
     try {
-      await navigator.clipboard.writeText(remoteUrl);
+      await navigator.clipboard.writeText(targetUrl);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -84,12 +90,16 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
         <div className="flex items-center justify-between border-b border-white/10 pb-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-400/30">
-              <Smartphone className="h-5 w-5" />
+              {targetRole === 'display' ? (
+                <Monitor className="h-5 w-5" />
+              ) : (
+                <Smartphone className="h-5 w-5" />
+              )}
             </div>
             <div>
-              <h2 className="text-base font-bold text-white">手機遠端遙控</h2>
+              <h2 className="text-base font-bold text-white">多機連線：遙控與副螢幕同步</h2>
               <p className="text-xs text-slate-400">
-                用手機掃描即可遙控開始、調速、跳句與改稿
+                可同時連接多台手機遙控器與多台副 iPad 提詞螢幕
               </p>
             </div>
           </div>
@@ -102,8 +112,36 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
           </button>
         </div>
 
+        {/* Role switcher tabs */}
+        <div className="mt-3.5 grid grid-cols-2 gap-1.5 rounded-xl bg-black/45 p-1 ring-1 ring-white/10">
+          <button
+            type="button"
+            onClick={() => setTargetRole('remote')}
+            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition cursor-pointer ${
+              targetRole === 'remote'
+                ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/40'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Smartphone className="h-3.5 w-3.5" />
+            手機遙控器
+          </button>
+          <button
+            type="button"
+            onClick={() => setTargetRole('display')}
+            className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition cursor-pointer ${
+              targetRole === 'display'
+                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/40'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Monitor className="h-3.5 w-3.5" />
+            副 iPad 同步螢幕
+          </button>
+        </div>
+
         {/* Status Pill */}
-        <div className="mt-4 flex items-center justify-between rounded-xl bg-black/40 px-3.5 py-2.5 ring-1 ring-white/10">
+        <div className="mt-3 flex items-center justify-between rounded-xl bg-black/40 px-3.5 py-2.5 ring-1 ring-white/10">
           <div className="flex items-center gap-2 text-xs">
             {status === 'connected' ? (
               <Wifi className="h-4 w-4 text-emerald-400" />
@@ -123,8 +161,8 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
             >
               {statusMessage ||
                 (connectedCount > 0
-                  ? `已連線 ${connectedCount} 台遙控裝置`
-                  : '等待手機掃描連線…')}
+                  ? `已連線 ${connectedCount} 台裝置（支援多台同時加入）`
+                  : '等待其他裝置掃描 QR Code 連線…')}
             </span>
           </div>
           <button
@@ -139,24 +177,30 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
         </div>
 
         {/* QR Code + Pairing Code */}
-        <div className="mt-4 flex flex-col items-center rounded-2xl bg-black/30 p-5 ring-1 ring-white/10">
+        <div className="mt-3.5 flex flex-col items-center rounded-2xl bg-black/30 p-4 text-center ring-1 ring-white/10">
           {qrDataUrl ? (
             <img
               src={qrDataUrl}
-              alt="手機遙控 QR Code"
-              className="h-48 w-48 rounded-xl bg-white p-2 shadow-lg"
+              alt={targetRole === 'display' ? '副螢幕同步 QR Code' : '手機遙控 QR Code'}
+              className="h-44 w-44 rounded-xl bg-white p-2 shadow-lg"
             />
           ) : (
-            <div className="flex h-48 w-48 items-center justify-center rounded-xl bg-white/5 text-xs text-slate-400">
+            <div className="flex h-44 w-44 items-center justify-center rounded-xl bg-white/5 text-xs text-slate-400">
               正在產生 QR Code…
             </div>
           )}
 
-          <div className="mt-4 text-center">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400">
-              配對碼
+          <p className="mt-2.5 text-[11px] text-slate-400">
+            {targetRole === 'display'
+              ? '用第 2、第 3 台 iPad 掃描，立即全螢幕同步滾動（各自可獨立開關鏡像）'
+              : '用多支手機掃描同一個碼，皆可同時即時控制進度、調字與改稿'}
+          </p>
+
+          <div className="mt-2.5 text-center">
+            <div className="text-[10px] uppercase tracking-wider text-slate-500">
+              多機共用配對碼
             </div>
-            <div className="font-mono-num mt-0.5 text-2xl font-bold tracking-[0.22em] text-cyan-300">
+            <div className="font-mono-num mt-0.5 text-xl font-bold tracking-[0.22em] text-cyan-300">
               {formattedCode}
             </div>
           </div>
@@ -164,17 +208,17 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
           <button
             type="button"
             onClick={handleCopy}
-            className="mt-3.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/15 cursor-pointer"
+            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl bg-white/10 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/15 cursor-pointer"
           >
             {copied ? (
               <>
                 <Check className="h-3.5 w-3.5 text-emerald-400" />
-                已複製遙控網址
+                已複製{targetRole === 'display' ? '副螢幕同步' : '手機遙控'}網址
               </>
             ) : (
               <>
                 <Copy className="h-3.5 w-3.5" />
-                複製遙控網址
+                複製{targetRole === 'display' ? '副螢幕同步' : '手機遙控'}網址
               </>
             )}
           </button>
@@ -191,7 +235,7 @@ export const RemotePairingModal: React.FC<RemotePairingModalProps> = ({
             className="flex items-center gap-1.5 rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-medium text-rose-300 ring-1 ring-rose-500/30 transition hover:bg-rose-500/25 cursor-pointer"
           >
             <PowerOff className="h-3.5 w-3.5" />
-            關閉遙控連線
+            關閉多機連線
           </button>
           <button
             type="button"

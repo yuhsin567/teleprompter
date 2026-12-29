@@ -49,6 +49,15 @@ export function buildRemoteUrl(roomCode: string): string {
   return url.toString();
 }
 
+export function buildMirrorDisplayUrl(roomCode: string): string {
+  if (typeof window === 'undefined') return `?display=${roomCode}`;
+  const url = new URL(window.location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('display', normalizeRoomCode(roomCode));
+  return url.toString();
+}
+
 export function buildP2PTransferUrl(code: string): string {
   if (typeof window === 'undefined') return `?receive=${code}`;
   const url = new URL(window.location.href);

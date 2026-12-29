@@ -1,4 +1,9 @@
-import type { PrompterMode, PrompterSettings, SpeechStatus } from './teleprompter';
+import type {
+  PrompterMode,
+  PrompterSettings,
+  PrompterTheme,
+  SpeechStatus,
+} from './teleprompter';
 
 export interface RemoteSyncState {
   title: string;
@@ -9,11 +14,18 @@ export interface RemoteSyncState {
   isRunning: boolean;
   speechStatus: SpeechStatus;
   fontSize: number;
+  lineHeight: number;
   autoScrollSpeed: number;
   mirrorHorizontal: boolean;
   mirrorVertical: boolean;
   contentWidth: number;
   guideLinePosition: number;
+  theme: PrompterTheme;
+  showReadingGuide: boolean;
+  dimReadText: boolean;
+  scrollLeadLines: number;
+  /** Normalized 0..1 scroll progress for keeping auto/manual modes synced across multiple iPads */
+  scrollRatio: number;
   elapsedSec: number;
   liveTranscript: string;
 }
