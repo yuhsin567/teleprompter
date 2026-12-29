@@ -15,7 +15,7 @@ export interface ScriptDocument {
 }
 
 export interface PrompterSettings {
-  fontSize: number; // px, 28 - 96
+  fontSize: number; // px, 28 - 160 (up to 120pt)
   lineHeight: number; // 1.3 - 2.2
   contentWidth: number; // %, 45 - 95 (narrower reduces eye scan on camera)
   guideLinePosition: number; // %, 20 - 50 from top

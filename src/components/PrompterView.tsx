@@ -694,7 +694,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             <button
               type="button"
               onClick={() =>
-                updateSettings({ fontSize: Math.min(96, settings.fontSize + 4) })
+                updateSettings({ fontSize: Math.min(160, settings.fontSize + 4) })
               }
               title="放大字體"
               className="p-1.5 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"

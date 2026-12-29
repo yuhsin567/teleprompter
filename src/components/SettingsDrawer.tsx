@@ -147,12 +147,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             <div>
               <div className="mb-1 flex justify-between text-xs">
                 <span className="text-slate-300">字體大小</span>
-                <span className="font-mono-num text-cyan-300">{settings.fontSize} px</span>
+                <span className="font-mono-num text-cyan-300">
+                  {settings.fontSize} px（{Math.round(settings.fontSize * 0.75)} pt）
+                </span>
               </div>
               <input
                 type="range"
                 min={28}
-                max={96}
+                max={160}
                 step={2}
                 value={settings.fontSize}
                 onChange={(e) => updateSettings({ fontSize: Number(e.target.value) })}
