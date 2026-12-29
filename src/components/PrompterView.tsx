@@ -828,7 +828,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   return (
     <div
       ref={rootRef}
-      className={`relative flex h-screen w-screen flex-col overflow-hidden ${theme.bg} select-none`}
+      className={`relative flex h-[100dvh] w-screen flex-col overflow-hidden ${theme.bg} pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] select-none`}
     >
       {/* Top Progress Hairline */}
       <div className="h-1 w-full bg-white/5">
@@ -838,12 +838,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         />
       </div>
 
-      {/* Top Broadcast Control Bar */}
-      <header
-        className={`z-30 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0d1017]/95 px-4 py-2.5 backdrop-blur-md transition-opacity duration-300 ${
-          isRunning ? 'opacity-65 hover:opacity-100' : 'opacity-100'
-        }`}
-      >
+      {/* Top Broadcast Control Bar (solid surface without backdrop-blur to prevent iPadOS PWA blur glitches) */}
+      <header className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0d1017] px-4 py-2.5">
         {/* Left: Back + Title + Timer */}
         <div className="flex items-center gap-3">
           <button
@@ -1150,9 +1146,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           </div>
         )}
 
-        {/* Top & Bottom subtle vignette fade */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-16 bg-gradient-to-b from-black/75 to-transparent" />
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-20 bg-gradient-to-t from-black/80 to-transparent" />
+        {/* Top & Bottom subtle edge fade */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-black/45 to-transparent" />
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-14 bg-gradient-to-t from-black/65 to-transparent" />
 
         {/* Scrollable Script Container */}
         <div
@@ -1266,7 +1262,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       </div>
 
       {/* Bottom Live Telemetry & Transcript Footer */}
-      <footer className="z-20 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0c0f15]/95 px-4 py-2.5 text-xs backdrop-blur-md">
+      <footer className="z-20 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0c0f15] px-4 py-2.5 text-xs">
         {/* Left: Mic Status + Real-time VU Meter */}
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">

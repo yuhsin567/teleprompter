@@ -126,7 +126,7 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
   const isConnected = status === 'connected' && remoteState !== null;
 
   return (
-    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#080a0f] text-slate-100">
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#080a0f] pt-[env(safe-area-inset-top)] text-slate-100">
       {/* Top Bar */}
       <header className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#0e121a] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
