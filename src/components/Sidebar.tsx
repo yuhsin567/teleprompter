@@ -104,7 +104,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex h-full w-72 max-w-[84vw] shrink-0 flex-col border-r border-white/10 bg-[#0e1117] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] transition-transform duration-200 ease-out md:static md:z-auto md:w-64 md:translate-x-0 md:pt-0 md:pb-0 lg:w-72 ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-full w-72 max-w-[84vw] shrink-0 flex-col border-r border-white/10 bg-[#0e1117] pt-[var(--pwa-safe-top)] pb-[var(--pwa-safe-bottom)] transition-transform duration-200 ease-out md:static md:z-auto md:w-64 md:translate-x-0 md:pt-0 md:pb-0 lg:w-72 ${
           mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
         }`}
       >

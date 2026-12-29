@@ -4,6 +4,27 @@
   :root {
     font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
     color-scheme: dark;
+    --pwa-safe-top: env(safe-area-inset-top, 0px);
+    --pwa-safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Guarantee full clearance below iPadOS / iOS standalone PWA frosted status bar & multitasking pill */
+  @media (display-mode: standalone) {
+    :root {
+      --pwa-safe-top: max(calc(env(safe-area-inset-top, 0px) + 14px), 40px);
+      --pwa-safe-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
+    }
+  }
+
+  html.pwa-standalone {
+    --pwa-safe-top: max(calc(env(safe-area-inset-top, 0px) + 14px), 40px);
+    --pwa-safe-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
+  }
+
+  html,
+  body {
+    background-color: #080a0f;
+    overscroll-behavior: none;
   }
 
   .font-mono-num {

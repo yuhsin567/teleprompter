@@ -99,7 +99,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="relative flex h-[100dvh] w-screen overflow-hidden bg-[#0a0c10] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-slate-100">
+    <div className="relative flex h-[100dvh] w-screen overflow-hidden bg-[#0a0c10] pt-[var(--pwa-safe-top)] pb-[var(--pwa-safe-bottom)] text-slate-100">
       <Sidebar
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}

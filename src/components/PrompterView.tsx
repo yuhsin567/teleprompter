@@ -932,7 +932,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   return (
     <div
       ref={rootRef}
-      className={`relative flex h-[100dvh] w-screen flex-col overflow-hidden ${theme.bg} pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] select-none`}
+      className={`relative flex h-[100dvh] w-screen flex-col overflow-hidden ${theme.bg} pt-[var(--pwa-safe-top)] pb-[var(--pwa-safe-bottom)] select-none`}
     >
       {/* Top Progress Hairline */}
       <div className="h-1 w-full bg-white/5">
@@ -1211,7 +1211,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
       {/* Discreet corner controls when Zen / Clean filming mode is active */}
       {cleanMode && (
-        <div className="fixed right-3 top-[calc(env(safe-area-inset-top)+0.75rem)] z-40 flex items-center gap-1.5 opacity-40 transition hover:opacity-100">
+        <div className="fixed right-3 top-[calc(var(--pwa-safe-top)+0.75rem)] z-40 flex items-center gap-1.5 opacity-40 transition hover:opacity-100">
           {mode !== 'manual' && (
             <button
               type="button"
