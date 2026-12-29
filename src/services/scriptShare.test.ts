@@ -13,6 +13,21 @@ describe('scriptShare encode/decode', () => {
     expect(decoded).toEqual(original);
   });
 
+  it('handles large multi-KB scripts without CompressionStream backpressure deadlock', async () => {
+    const repeated =
+      '今天這一集非常精彩，我們要來聊聊 2026 年最受矚目的 AI Workflow 與拍攝提詞實戰經驗。\n'.repeat(
+        120
+      );
+    const original = {
+      title: '超長完整腳本測試',
+      content: repeated,
+    };
+    const url = await buildScriptShareUrl(original);
+    const hash = url.slice(url.indexOf('#'));
+    const decoded = await parseScriptFromHash(hash);
+    expect(decoded).toEqual(original);
+  });
+
   it('returns null for invalid or non-import hashes', async () => {
     expect(await parseScriptFromHash('#other=123')).toBeNull();
     expect(await parseScriptFromHash('#import=z.invalid!!!')).toBeNull();

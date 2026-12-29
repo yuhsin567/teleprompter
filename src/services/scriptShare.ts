@@ -26,10 +26,10 @@ async function deflateBytes(input: Uint8Array): Promise<Uint8Array | null> {
   if (typeof CompressionStream === 'undefined') return null;
   try {
     const cs = new CompressionStream('deflate-raw');
+    const readPromise = new Response(cs.readable).arrayBuffer();
     const writer = cs.writable.getWriter();
-    await writer.write(new Uint8Array(input));
-    await writer.close();
-    const buf = await new Response(cs.readable).arrayBuffer();
+    const writePromise = writer.write(new Uint8Array(input)).then(() => writer.close());
+    const [, buf] = await Promise.all([writePromise, readPromise]);
     return new Uint8Array(buf);
   } catch {
     return null;
@@ -40,10 +40,10 @@ async function inflateBytes(input: Uint8Array): Promise<Uint8Array | null> {
   if (typeof DecompressionStream === 'undefined') return null;
   try {
     const ds = new DecompressionStream('deflate-raw');
+    const readPromise = new Response(ds.readable).arrayBuffer();
     const writer = ds.writable.getWriter();
-    await writer.write(new Uint8Array(input));
-    await writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
+    const writePromise = writer.write(new Uint8Array(input)).then(() => writer.close());
+    const [, buf] = await Promise.all([writePromise, readPromise]);
     return new Uint8Array(buf);
   } catch {
     return null;

@@ -29,25 +29,29 @@ export const ShareScriptModal: React.FC<ShareScriptModalProps> = ({
     setQrDataUrl('');
     setTooLongForQr(false);
 
-    buildScriptShareUrl({ title, content }).then(async (url) => {
-      if (!active) return;
-      setShareUrl(url);
-      if (url.length > MAX_QR_URL_LENGTH) {
-        setTooLongForQr(true);
-        return;
-      }
-      try {
-        const dataUrl = await QRCode.toDataURL(url, {
-          width: 240,
-          margin: 2,
-          errorCorrectionLevel: url.length > 900 ? 'L' : 'M',
-          color: { dark: '#080a0f', light: '#ffffff' },
-        });
-        if (active) setQrDataUrl(dataUrl);
-      } catch {
+    buildScriptShareUrl({ title, content })
+      .then(async (url) => {
+        if (!active) return;
+        setShareUrl(url);
+        if (url.length > MAX_QR_URL_LENGTH) {
+          setTooLongForQr(true);
+          return;
+        }
+        try {
+          const dataUrl = await QRCode.toDataURL(url, {
+            width: 240,
+            margin: 2,
+            errorCorrectionLevel: url.length > 900 ? 'L' : 'M',
+            color: { dark: '#080a0f', light: '#ffffff' },
+          });
+          if (active) setQrDataUrl(dataUrl);
+        } catch {
+          if (active) setTooLongForQr(true);
+        }
+      })
+      .catch(() => {
         if (active) setTooLongForQr(true);
-      }
-    });
+      });
 
     return () => {
       active = false;
