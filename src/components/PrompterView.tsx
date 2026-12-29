@@ -839,31 +839,32 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       </div>
 
       {/* Top Broadcast Control Bar (solid surface without backdrop-blur to prevent iPadOS PWA blur glitches) */}
-      <header className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0d1017] px-4 py-2.5">
+      <header className="z-30 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0d1017] px-2.5 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
         {/* Left: Back + Title + Timer */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           <button
             type="button"
             onClick={() => {
               stopVoiceTracking();
               onExit();
             }}
-            className="flex items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
+            title="返回編輯"
+            className="flex items-center gap-1.5 rounded-lg bg-white/5 px-2 py-1.5 text-xs font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:px-2.5 cursor-pointer"
           >
             <ArrowLeft className="h-4 w-4" />
-            返回編輯
+            <span className="hidden sm:inline">返回編輯</span>
           </button>
 
-          <div className="hidden max-w-44 truncate text-sm font-semibold text-white md:block">
+          <div className="hidden max-w-44 truncate text-sm font-semibold text-white lg:block">
             {activeDoc?.title || '提詞模式'}
           </div>
 
-          <div className="flex items-center gap-2 rounded-lg bg-black/40 px-2.5 py-1 text-xs ring-1 ring-white/10">
+          <div className="flex items-center gap-1.5 rounded-lg bg-black/40 px-2 py-1 text-[11px] ring-1 ring-white/10 sm:gap-2 sm:px-2.5 sm:text-xs">
             <span className="font-mono-num font-semibold text-cyan-300">
               {formatClock(elapsedSec)}
             </span>
-            <span className="text-slate-600">/</span>
-            <span className="font-mono-num text-slate-400" title="預估剩餘講時">
+            <span className="hidden text-slate-600 sm:inline">/</span>
+            <span className="font-mono-num hidden text-slate-400 sm:inline" title="預估剩餘講時">
               剩餘 {formatClock(estRemainingSec)}
             </span>
             <span className="font-mono-num text-[11px] text-emerald-400">
@@ -873,13 +874,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         </div>
 
         {/* Center: Mode switcher + Play/Pause + Reset */}
-        <div className="flex items-center gap-2">
-          <div className="flex rounded-xl bg-black/50 p-1 ring-1 ring-white/10">
+        <div className="order-3 flex w-full items-center justify-between gap-1.5 sm:order-none sm:w-auto sm:justify-center sm:gap-2">
+          <div className="flex rounded-xl bg-black/50 p-0.5 ring-1 ring-white/10 sm:p-1">
             {(
               [
-                { id: 'voice', label: '語音跟隨', icon: Mic },
-                { id: 'auto', label: '定速捲動', icon: Gauge },
-                { id: 'manual', label: '手動', icon: Hand },
+                { id: 'voice', label: '語音', fullLabel: '語音跟隨', icon: Mic },
+                { id: 'auto', label: '定速', fullLabel: '定速捲動', icon: Gauge },
+                { id: 'manual', label: '手動', fullLabel: '手動', icon: Hand },
               ] as const
             ).map((item) => {
               const Icon = item.icon;
@@ -889,14 +890,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                   key={item.id}
                   type="button"
                   onClick={() => handleModeChange(item.id)}
-                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition sm:gap-1.5 sm:px-2.5 sm:text-xs cursor-pointer ${
                     active
                       ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/40'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5" />
-                  {item.label}
+                  <span className="sm:hidden">{item.label}</span>
+                  <span className="hidden sm:inline">{item.fullLabel}</span>
                 </button>
               );
             })}
@@ -906,7 +908,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             <button
               type="button"
               onClick={togglePlayPause}
-              className={`flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold shadow-lg transition cursor-pointer ${
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold shadow-lg transition sm:flex-none sm:px-4 sm:py-2 cursor-pointer ${
                 isRunning
                   ? 'bg-rose-500 text-white shadow-rose-500/25 hover:bg-rose-400'
                   : 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-slate-950 shadow-cyan-500/25 hover:brightness-110'
@@ -916,23 +918,24 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                 isRunning ? (
                   <>
                     <MicOff className="h-4 w-4" />
-                    暫停收音
+                    暫停
                   </>
                 ) : (
                   <>
                     <Mic className="h-4 w-4" />
-                    開始收音跟隨
+                    <span className="sm:hidden">開始</span>
+                    <span className="hidden sm:inline">開始收音跟隨</span>
                   </>
                 )
               ) : isRunning ? (
                 <>
                   <Pause className="h-4 w-4" />
-                  暫停捲動
+                  暫停
                 </>
               ) : (
                 <>
                   <Play className="h-4 w-4" />
-                  開始捲動
+                  開始
                 </>
               )}
             </button>
@@ -942,14 +945,14 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             type="button"
             onClick={handleReset}
             title="回到開頭 (R)"
-            className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
+            className="rounded-lg bg-white/5 p-1.5 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:p-2 cursor-pointer"
           >
             <RotateCcw className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Right: Quick Font Size, Mirror, Simulator, Fullscreen, Settings */}
-        <div className="flex items-center gap-1.5">
+        {/* Right: Quick Font Size, Remote, Chapters, Mirror, Simulator, Fullscreen, Settings */}
+        <div className="flex items-center gap-1 sm:gap-1.5">
           <div className="hidden items-center rounded-lg bg-white/5 ring-1 ring-white/10 sm:flex">
             <button
               type="button"
@@ -1058,7 +1061,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             type="button"
             onClick={() => setSimOpen((v) => !v)}
             title="無麥克風模擬說話測試"
-            className={`rounded-lg p-2 ring-1 transition cursor-pointer ${
+            className={`hidden rounded-lg p-2 ring-1 transition sm:inline-flex cursor-pointer ${
               simOpen
                 ? 'bg-amber-500/20 text-amber-300 ring-amber-400/40'
                 : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
@@ -1071,7 +1074,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             type="button"
             onClick={toggleFullscreen}
             title="切換全螢幕 (F)"
-            className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
+            className="hidden rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:inline-flex cursor-pointer"
           >
             {isFullscreen ? (
               <Minimize2 className="h-4 w-4" />
@@ -1337,7 +1340,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                 </span>
               </div>
             ) : (
-              <span className="text-slate-500">
+              <span className="hidden text-slate-500 sm:inline">
                 點擊任一字詞即可重新定位 · 臨場發揮時畫面會自動等待你回到講稿
               </span>
             )}

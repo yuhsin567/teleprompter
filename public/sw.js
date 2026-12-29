@@ -1,4 +1,4 @@
-const CACHE_NAME = 'flowprompt-shell-v3';
+const CACHE_NAME = 'flowprompt-shell-v4';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

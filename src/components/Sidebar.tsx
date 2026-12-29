@@ -8,6 +8,7 @@ import {
   Smartphone,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import { parseScript } from '../engine/tokenizer';
@@ -20,10 +21,16 @@ function formatDuration(tokenCount: number, wpm: number): string {
 }
 
 interface SidebarProps {
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
   onOpenRemote: () => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ onOpenRemote }) => {
+export const Sidebar: React.FC<SidebarProps> = ({
+  mobileOpen,
+  onCloseMobile,
+  onOpenRemote,
+}) => {
   const scripts = useTeleprompterStore((s) => s.scripts);
   const activeScriptId = useTeleprompterStore((s) => s.activeScriptId);
   const wpm = useTeleprompterStore((s) => s.settings.wordsPerMinute);
@@ -87,23 +94,49 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenRemote }) => {
   };
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col border-r border-white/10 bg-[#0e1117]">
-      {/* Brand header */}
-      <div className="flex items-center gap-2.5 border-b border-white/10 px-4 py-4">
-        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-emerald-400 text-slate-950 shadow-lg shadow-cyan-500/20">
-          <Radio className="h-5 w-5" />
+    <>
+      {/* Mobile Drawer Backdrop */}
+      {mobileOpen && (
+        <div
+          onClick={onCloseMobile}
+          className="fixed inset-0 z-40 bg-black/65 md:hidden"
+        />
+      )}
+
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 flex h-full w-72 max-w-[84vw] shrink-0 flex-col border-r border-white/10 bg-[#0e1117] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] transition-transform duration-200 ease-out md:static md:z-auto md:w-64 md:translate-x-0 md:pt-0 md:pb-0 lg:w-72 ${
+          mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
+        }`}
+      >
+        {/* Brand header */}
+        <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-emerald-400 text-slate-950 shadow-lg shadow-cyan-500/20">
+              <Radio className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold tracking-tight text-white">FlowPrompt</h1>
+              <p className="text-[11px] text-slate-400">語音跟隨智慧提詞機</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="關閉選單"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white md:hidden cursor-pointer"
+          >
+            <X className="h-5 w-5" />
+          </button>
         </div>
-        <div>
-          <h1 className="text-base font-bold tracking-tight text-white">FlowPrompt</h1>
-          <p className="text-[11px] text-slate-400">語音跟隨智慧提詞機</p>
-        </div>
-      </div>
 
       {/* Actions */}
       <div className="flex gap-2 p-3">
         <button
           type="button"
-          onClick={() => createScript('新講稿', '')}
+          onClick={() => {
+            createScript('新講稿', '');
+            onCloseMobile();
+          }}
           className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-300 ring-1 ring-cyan-400/30 transition hover:bg-cyan-500/25 cursor-pointer"
         >
           <Plus className="h-4 w-4" />
@@ -139,7 +172,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenRemote }) => {
           return (
             <div
               key={doc.id}
-              onClick={() => selectScript(doc.id)}
+              onClick={() => {
+                selectScript(doc.id);
+                onCloseMobile();
+              }}
               className={`group relative flex cursor-pointer flex-col rounded-xl px-3 py-2.5 transition ${
                 isActive
                   ? 'bg-white/10 text-white ring-1 ring-cyan-400/40'
@@ -218,5 +254,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenRemote }) => {
         </p>
       </div>
     </aside>
+    </>
   );
 };
