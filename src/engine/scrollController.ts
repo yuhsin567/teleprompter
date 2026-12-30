@@ -1,3 +1,8 @@
+import {
+  resolveInterpolatedLinePosition,
+  type LineLayoutCache,
+} from './lineLayoutCache';
+
 export interface ScrollDampingConfig {
   /** Base exponential stiffness (1/s) for normal line transitions (95% settle <= 200ms at 15) */
   baseStiffness: number;
@@ -21,7 +26,7 @@ export const DEFAULT_SCROLL_DAMPING_CONFIG: Readonly<ScrollDampingConfig> = Obje
 
 /**
  * Target calculation input.
- * `intraLineProgress` is reserved for Milestone 2 intra-line continuous interpolation.
+ * Supports intra-line continuous interpolation via `intraLineProgress` and optional `nextLineTop`.
  */
 export interface ScrollTargetInput {
   elementTop: number;
@@ -29,18 +34,34 @@ export interface ScrollTargetInput {
   guideLinePx: number;
   lineHeightPx: number;
   scrollLeadLines: number;
-  /** Reserved for M2: optional intra-line progress (0..1) */
+  /** Optional intra-line progress in [0, 1] */
   intraLineProgress?: number;
+  /** Optional next visual line top (px) for exact visual-line interpolation */
+  nextLineTop?: number;
+  /** Optional maximum scrollable height to clamp desired scroll within [0, maxScrollTop] */
+  maxScrollTop?: number;
+}
+
+export interface CachedScrollTargetInput {
+  cache: LineLayoutCache;
+  cursor: number;
+  guideLinePx: number;
+  lineHeightPx: number;
+  scrollLeadLines: number;
+  maxScrollTop?: number;
 }
 
 /**
- * Reserved for Milestone 2 monotonic anti-jitter guard.
+ * Monotonic anti-jitter guard options for normal forward voice following.
  */
 export interface MonotonicGuardOptions {
   enabled?: boolean;
-  /** Small backward jitter (px) to suppress when monotonic guard is active */
+  /**
+   * Maximum backward delta (px) to suppress when monotonic guard is active.
+   * Defaults to `Infinity` (strictly monotonic forward) unless `allowBackward` is true.
+   */
   maxBackwardJitterPx?: number;
-  /** Allow explicit backward movement (e.g. jumpToToken / confirmed rewind) */
+  /** Allow explicit backward movement (e.g. jumpToToken / confirmed rewind / reset) */
   allowBackward?: boolean;
 }
 
@@ -49,6 +70,8 @@ export interface ScrollControllerState {
   virtualScrollTop: number;
   /** Last DOM scrollTop written/observed by the controller */
   lastObservedDomScrollTop: number;
+  /** Monotonic forward floor for desiredScroll during normal voice following */
+  monotonicFloorScrollTop: number;
   /** Whether virtualScrollTop has been initialized from a live container */
   initialized: boolean;
 }
@@ -66,6 +89,8 @@ export interface VoiceScrollStepInput {
 
 export interface VoiceScrollStepResult {
   nextScrollTop: number;
+  /** Effective desiredScroll after clamping to [0, maxScrollTop] and monotonic guard */
+  effectiveDesiredScroll: number;
   moved: boolean;
   settled: boolean;
   diff: number;
@@ -95,16 +120,30 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 export function createScrollControllerState(initialScrollTop = 0): ScrollControllerState {
+  const safe = Math.max(0, initialScrollTop);
   return {
-    virtualScrollTop: Math.max(0, initialScrollTop),
-    lastObservedDomScrollTop: Math.max(0, initialScrollTop),
+    virtualScrollTop: safe,
+    lastObservedDomScrollTop: safe,
+    monotonicFloorScrollTop: 0,
     initialized: false,
   };
 }
 
 /**
+ * Reset or release the monotonic anti-jitter floor (e.g. on confirmed rewind,
+ * jumpToToken, manual scroll, reset, remote jump, or script/layout changes).
+ */
+export function resetMonotonicFloor(
+  state: ScrollControllerState,
+  floorScrollTop = 0
+): void {
+  state.monotonicFloorScrollTop = Math.max(0, floorScrollTop);
+}
+
+/**
  * Explicitly synchronize the floating-point accumulator with the real DOM scrollTop
  * (e.g. on manual wheel/touch scroll, jumpToToken, or reset).
+ * Also clears the monotonic floor so subsequent targets establish a fresh baseline.
  */
 export function syncVirtualScrollTop(
   state: ScrollControllerState,
@@ -113,6 +152,7 @@ export function syncVirtualScrollTop(
   const safe = Math.max(0, domScrollTop);
   state.virtualScrollTop = safe;
   state.lastObservedDomScrollTop = safe;
+  state.monotonicFloorScrollTop = 0;
   state.initialized = true;
 }
 
@@ -139,6 +179,7 @@ function syncIfExternallyScrolled(
   ) {
     state.virtualScrollTop = safeActual;
     state.lastObservedDomScrollTop = safeActual;
+    state.monotonicFloorScrollTop = 0;
     state.initialized = true;
   }
 }
@@ -148,14 +189,45 @@ function syncIfExternallyScrolled(
  */
 export function computeDesiredScrollTarget(input: ScrollTargetInput): number {
   const leadPx = input.scrollLeadLines * input.lineHeightPx;
+  const lineStepPx =
+    input.nextLineTop !== undefined && input.nextLineTop > input.elementTop
+      ? input.nextLineTop - input.elementTop
+      : input.lineHeightPx;
   const intraLineOffset =
     input.intraLineProgress !== undefined && input.intraLineProgress > 0
-      ? clamp(input.intraLineProgress, 0, 1) * input.lineHeightPx
+      ? clamp(input.intraLineProgress, 0, 1) * lineStepPx
       : 0;
-  return Math.max(
+  const raw = Math.max(
     0,
     input.elementTop - input.guideLinePx + input.elementHeight * 0.5 + leadPx + intraLineOffset
   );
+  if (input.maxScrollTop !== undefined) {
+    return clamp(raw, 0, Math.max(0, input.maxScrollTop));
+  }
+  return raw;
+}
+
+/**
+ * Compute continuous desired scrollTop directly from the cached visual line layout
+ * using intra-line character/token progress interpolation (zero DOM layout reads).
+ * Returns `null` if the cache is not yet populated.
+ */
+export function computeDesiredScrollFromCache(
+  input: CachedScrollTargetInput
+): number | null {
+  const resolved = resolveInterpolatedLinePosition(input.cache, input.cursor);
+  if (!resolved) return null;
+
+  return computeDesiredScrollTarget({
+    elementTop: resolved.line.top,
+    nextLineTop: resolved.line.nextLineTop,
+    elementHeight: resolved.line.height,
+    guideLinePx: input.guideLinePx,
+    lineHeightPx: input.lineHeightPx,
+    scrollLeadLines: input.scrollLeadLines,
+    intraLineProgress: resolved.progress,
+    maxScrollTop: input.maxScrollTop,
+  });
 }
 
 /**
@@ -207,12 +279,22 @@ export function stepVoiceScroll(
 
   let target = clamp(input.desiredScroll, 0, maxScroll);
 
-  if (input.monotonicGuard?.enabled && !input.monotonicGuard.allowBackward) {
-    const backwardDelta = state.virtualScrollTop - target;
-    const maxJitter = input.monotonicGuard.maxBackwardJitterPx ?? 12;
-    if (backwardDelta > 0 && backwardDelta <= maxJitter) {
-      target = state.virtualScrollTop;
+  if (input.monotonicGuard?.enabled) {
+    if (input.monotonicGuard.allowBackward) {
+      // Explicit rewind / jump / reset: adopt the new target as the fresh floor
+      state.monotonicFloorScrollTop = target;
+    } else {
+      const floor = Math.min(maxScroll, state.monotonicFloorScrollTop);
+      const backwardDelta = floor - target;
+      const maxJitter = input.monotonicGuard.maxBackwardJitterPx ?? Infinity;
+      if (backwardDelta > 0 && backwardDelta <= maxJitter) {
+        target = floor;
+      } else {
+        state.monotonicFloorScrollTop = target;
+      }
     }
+  } else {
+    state.monotonicFloorScrollTop = target;
   }
 
   const diff = target - state.virtualScrollTop;
@@ -220,6 +302,7 @@ export function stepVoiceScroll(
     state.lastObservedDomScrollTop = Math.max(0, input.actualScrollTop);
     return {
       nextScrollTop: state.virtualScrollTop,
+      effectiveDesiredScroll: target,
       moved: false,
       settled: true,
       diff,
@@ -241,6 +324,7 @@ export function stepVoiceScroll(
 
   return {
     nextScrollTop: nextVirtual,
+    effectiveDesiredScroll: target,
     moved: true,
     settled: Math.abs(target - nextVirtual) <= deadbandPx,
     diff,

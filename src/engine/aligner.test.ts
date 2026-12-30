@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { parseScript } from './tokenizer';
+import { expandNumberToCjkChars, parseScript } from './tokenizer';
 import {
   EXTRA_LOOKAHEAD_MAX,
   EXTRA_LOOKAHEAD_STEP,
+  alignDualTrackTranscript,
   alignSpokenText,
   computeExtraLookahead,
+  createDualTrackTranscriptState,
   nextConsecutiveMisses,
 } from './aligner';
 
@@ -237,5 +239,254 @@ describe('parseScript & alignSpokenText', () => {
     expect(recovered).toBe(true);
     expect(misses).toBe(0);
     expect(cursor).toBe(parsed.speakableTokens.length);
+  });
+
+  it('expands natural Chinese numbers, years, decimals, percentages, and 兩/二 with zero alignment lag (S05)', () => {
+    expect(expandNumberToCjkChars('10').join('')).toBe('十');
+    expect(expandNumberToCjkChars('15').join('')).toBe('十五');
+    expect(expandNumberToCjkChars('20').join('')).toBe('二十');
+    expect(expandNumberToCjkChars('30').join('')).toBe('三十');
+    expect(expandNumberToCjkChars('35').join('')).toBe('三十五');
+    expect(expandNumberToCjkChars('100').join('')).toBe('一百');
+    expect(expandNumberToCjkChars('105').join('')).toBe('一百零五');
+    expect(expandNumberToCjkChars('2026', '年').join('')).toBe('二零二六');
+    expect(expandNumberToCjkChars('3.14').join('')).toBe('三點一四');
+    expect(expandNumberToCjkChars('30%').join('')).toBe('百分之三十');
+    expect(expandNumberToCjkChars('100%').join('')).toBe('百分之一百');
+
+    const numScript =
+      '我們只要 15 分鐘就能完成 20 項設定，效率提升 30%，準確率高達 100%，在 2026 年版本誤差低於 3.14，總共有 200 個範例與 105 種模板，還有 35 個快捷鍵。';
+    const parsed = parseScript(numScript);
+
+    let cursor = 0;
+    const utterances = [
+      '我們只要十五分鐘',
+      '就能完成二十項設定',
+      '效率提升百分之三十',
+      '準確率高達百分之一百',
+      '在二零二六年版本誤差低於三點一四',
+      '總共有兩百個範例與一百零五種模板',
+      '還有三十五個快捷鍵',
+    ];
+
+    for (const spoken of utterances) {
+      const r = alignSpokenText(parsed.speakableTokens, cursor, spoken);
+      expect(r.matched).toBe(true);
+      expect(r.newCursor).toBeGreaterThan(cursor);
+      cursor = r.newCursor;
+    }
+
+    // Zero lag at the end of the entire numeric-heavy sentence
+    expect(cursor).toBe(parsed.speakableTokens.length);
+  });
+
+  it('weights long English words, 2-3 letter acronyms, and incomplete interim prefixes smoothly (S04)', () => {
+    const mixedScript =
+      '這套系統整合了 AI 與 SDK 並透過 API 提供 PWA 與 QR 掃描，同時支援 WebRTC 同步和 Workflow 自動化與 Teleprompter 引擎。';
+    const parsed = parseScript(mixedScript);
+
+    // Track acronyms AI, SDK, API, PWA, QR accurately
+    const rAcronyms = alignSpokenText(
+      parsed.speakableTokens,
+      0,
+      '這套系統整合了AI與SDK並透過API提供PWA與QR掃描'
+    );
+    expect(rAcronyms.matched).toBe(true);
+    const scanIdx = parsed.speakableTokens.findIndex((t) => t.normalized === '描') + 1;
+    expect(rAcronyms.newCursor).toBe(scanIdx);
+
+    // Incomplete interim English prefix ("we" / "web" for "WebRTC") must not stall preceding text
+    const rInterimPrefix = alignSpokenText(
+      parsed.speakableTokens,
+      scanIdx,
+      '同時支援 we'
+    );
+    expect(rInterimPrefix.matched).toBe(true);
+    expect(rInterimPrefix.newCursor).toBeGreaterThan(scanIdx);
+
+    // Speaking a single long English word ("WebRTC" / "Workflow" / "Teleprompter") advances without waiting for extra CJK tokens
+    const webrtcIdx = parsed.speakableTokens.findIndex((t) => t.normalized === 'webrtc');
+    const rSingleLong = alignSpokenText(parsed.speakableTokens, webrtcIdx, 'WebRTC');
+    expect(rSingleLong.matched).toBe(true);
+    expect(rSingleLong.newCursor).toBe(webrtcIdx + 1);
+
+    const teleIdx = parsed.speakableTokens.findIndex((t) => t.normalized === 'teleprompter');
+    const rTele = alignSpokenText(parsed.speakableTokens, teleIdx, 'Teleprompter');
+    expect(rTele.matched).toBe(true);
+    expect(rTele.newCursor).toBe(teleIdx + 1);
+  });
+
+  it('uses dual-track unconsumed watermark so stale finalized chunks do not interfere with fresh interim speech', () => {
+    const script =
+      '大家好歡迎來到今天的直播現場。今天第一段先介紹背景故事。接下來第二段直接展示核心功能示範。';
+    const parsed = parseScript(script);
+    const dualState = createDualTrackTranscriptState();
+    let cursor = 0;
+
+    // Utterance 1 finalized
+    const r1 = alignDualTrackTranscript(
+      parsed.speakableTokens,
+      cursor,
+      {
+        finalTranscript: '大家好歡迎來到今天的直播現場',
+        interimTranscript: '',
+        combinedTranscript: '大家好歡迎來到今天的直播現場',
+        isFinal: true,
+      },
+      'balanced',
+      0,
+      dualState
+    );
+    expect(r1.matched).toBe(true);
+    cursor = r1.newCursor;
+
+    // Utterance 2 interim: combinedTranscript still carries old finalized chunk,
+    // while interimTranscript carries the fresh speech
+    const r2 = alignDualTrackTranscript(
+      parsed.speakableTokens,
+      cursor,
+      {
+        finalTranscript: '',
+        interimTranscript: '今天第一段先介紹',
+        combinedTranscript: '大家好歡迎來到今天的直播現場 今天第一段先介紹',
+        isFinal: false,
+      },
+      'balanced',
+      0,
+      dualState
+    );
+    expect(r2.matched).toBe(true);
+    expect(r2.newCursor).toBeGreaterThan(cursor);
+    cursor = r2.newCursor;
+
+    // Incremental interim extension consumes only the new unconsumed delta + tiny bridge
+    const r3 = alignDualTrackTranscript(
+      parsed.speakableTokens,
+      cursor,
+      {
+        finalTranscript: '',
+        interimTranscript: '今天第一段先介紹背景故事接下來第二段直接展示核心功能示範',
+        combinedTranscript:
+          '大家好歡迎來到今天的直播現場 今天第一段先介紹背景故事接下來第二段直接展示核心功能示範',
+        isFinal: false,
+      },
+      'balanced',
+      0,
+      dualState
+    );
+    expect(r3.matched).toBe(true);
+    expect(r3.newCursor).toBe(parsed.speakableTokens.length);
+  });
+
+  it('recovers from ultra-long skip-ahead >= 270 tokens via Global Anchor Rescue (S08b)', () => {
+    const filler = Array.from(
+      { length: 14 },
+      (_, i) =>
+        `這是用來驗證超長距離跨段跳句脫困機制的背景說明文字段落編號第${i + 1}段。`
+    ).join('\n');
+    const longScript = `開場先跟大家問聲好歡迎收看本日節目。\n${filler}\n壓軸重點總結全面提升拍攝流暢度感謝各位收看。`;
+    const parsed = parseScript(longScript);
+
+    let cursor = 8; // After "開場先跟大家問聲"
+    let misses = 0;
+
+    // Ensure the skip distance is strictly >= 270 tokens (beyond M1 255-token cap)
+    const targetStart = parsed.speakableTokens.findIndex((t) => t.normalized === '壓');
+    expect(targetStart - cursor).toBeGreaterThanOrEqual(270);
+
+    let recovered = false;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const extra = computeExtraLookahead(misses);
+      const r = alignSpokenText(
+        parsed.speakableTokens,
+        cursor,
+        '壓軸重點總結全面提升拍攝流暢度',
+        'balanced',
+        extra,
+        { consecutiveMisses: misses }
+      );
+      misses = nextConsecutiveMisses(misses, cursor, r);
+      if (r.matched && r.newCursor !== cursor) {
+        cursor = r.newCursor;
+        recovered = true;
+        break;
+      }
+    }
+
+    expect(recovered).toBe(true);
+    expect(misses).toBe(0);
+    expect(cursor).toBeGreaterThan(targetStart + 10);
+  });
+
+  it('guarantees strictly 0 false jumps during 8-15 char off-script ad-libs and repeated sentences (S09)', () => {
+    const repeatedHook = '各位觀眾記得按讚訂閱並且開啟小鈴鐺通知。';
+    const bodyA = Array.from(
+      { length: 6 },
+      (_, i) => `第一主題深入剖析燈光佈置與鏡頭構圖細節要點第${i + 1}條。`
+    ).join('\n');
+    const bodyB = Array.from(
+      { length: 6 },
+      (_, i) => `第二主題分享收音降噪與剪輯節奏控管實戰經驗第${i + 1}條。`
+    ).join('\n');
+    const script = `哈囉歡迎回到頻道今天內容非常精彩。\n${bodyA}\n${repeatedHook}\n${bodyB}\n${repeatedHook}\n最後預告下週特別企劃敬請期待。`;
+    const parsed = parseScript(script);
+
+    const startCursor = 8;
+    let cursor = startCursor;
+    let misses = 0;
+
+    // 1. Multiple consecutive 8-15 char off-script ad-libs pushing misses & extraLookahead to max (180)
+    const adLibs = [
+      '對了順便聊一下昨天台北下雨超級大',
+      '剛剛工作人員幫我遞了一杯冰拿鐵',
+      '大家現在看畫面光線會不會太刺眼呢',
+      '其實我昨天晚上熬夜剪片差點睡過頭',
+      '我們現場冷氣開得有點強稍微穿件外套',
+      '好了扯遠了我們趕快拉回正題繼續說',
+    ];
+
+    for (const adLib of adLibs) {
+      const extra = computeExtraLookahead(misses);
+      const r = alignSpokenText(
+        parsed.speakableTokens,
+        cursor,
+        adLib,
+        'balanced',
+        extra,
+        { consecutiveMisses: misses }
+      );
+      misses = nextConsecutiveMisses(misses, cursor, r);
+      if (r.matched && r.newCursor !== cursor) {
+        cursor = r.newCursor;
+      }
+      expect(cursor).toBe(startCursor);
+    }
+
+    // Confirm misses escalated into Global Rescue territory yet produced ZERO false jumps
+    expect(misses).toBeGreaterThanOrEqual(5);
+
+    // 2. Ambiguous repeated sentence occurring twice far ahead must NOT trigger a blind jump
+    const rAmbiguous = alignSpokenText(
+      parsed.speakableTokens,
+      cursor,
+      '各位觀眾記得按讚訂閱並且開啟小鈴鐺',
+      'balanced',
+      computeExtraLookahead(misses),
+      { consecutiveMisses: misses }
+    );
+    expect(rAmbiguous.matched).toBe(false);
+    expect(rAmbiguous.newCursor).toBe(startCursor);
+
+    // 3. Unique disambiguating clause immediately after the second repeated hook locks accurately
+    const rUnique = alignSpokenText(
+      parsed.speakableTokens,
+      cursor,
+      '最後預告下週特別企劃敬請期待',
+      'balanced',
+      computeExtraLookahead(misses),
+      { consecutiveMisses: misses }
+    );
+    expect(rUnique.matched).toBe(true);
+    expect(rUnique.newCursor).toBe(parsed.speakableTokens.length);
   });
 });

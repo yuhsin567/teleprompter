@@ -98,13 +98,80 @@ function makeLatinToken(
 }
 
 /**
- * Expand a numeric string into spoken CJK digit tokens.
- * e.g. "2026" -> ['二', '零', '二', '六']
- * Handles simple natural Chinese numbers (like 10..99) or digit-by-digit cleanly.
+ * Expand a non-negative integer (< 100,000,000) into natural spoken Mandarin CJK characters.
+ * e.g. 10 -> ['十'], 15 -> ['十', '五'], 20 -> ['二', '十'], 35 -> ['三', '十', '五'],
+ * 100 -> ['一', '百'], 105 -> ['一', '百', '零', '五'], 1200 -> ['一', '千', '二', '百'].
  */
-function expandNumberToCjkChars(numStr: string): string[] {
+function expandIntegerToNaturalCjk(n: number, omitLeadingOneInTens = true): string[] {
+  if (!Number.isFinite(n) || n < 0) return [];
+  if (n === 0) return ['零'];
+
+  if (n < 10) {
+    return [DIGIT_TO_CJK[String(n)]];
+  }
+
+  if (n < 100) {
+    const tens = Math.floor(n / 10);
+    const ones = n % 10;
+    const out: string[] = [];
+    if (tens === 1 && omitLeadingOneInTens) {
+      out.push('十');
+    } else {
+      out.push(DIGIT_TO_CJK[String(tens)], '十');
+    }
+    if (ones > 0) {
+      out.push(DIGIT_TO_CJK[String(ones)]);
+    }
+    return out;
+  }
+
+  if (n < 1000) {
+    const hundreds = Math.floor(n / 100);
+    const rem = n % 100;
+    const out = [DIGIT_TO_CJK[String(hundreds)], '百'];
+    if (rem === 0) return out;
+    if (rem < 10) {
+      out.push('零', DIGIT_TO_CJK[String(rem)]);
+    } else {
+      out.push(...expandIntegerToNaturalCjk(rem, false));
+    }
+    return out;
+  }
+
+  if (n < 10000) {
+    const thousands = Math.floor(n / 1000);
+    const rem = n % 1000;
+    const out = [DIGIT_TO_CJK[String(thousands)], '千'];
+    if (rem === 0) return out;
+    if (rem < 10) {
+      out.push('零', DIGIT_TO_CJK[String(rem)]);
+    } else if (rem < 100) {
+      out.push('零', ...expandIntegerToNaturalCjk(rem, true));
+    } else {
+      out.push(...expandIntegerToNaturalCjk(rem, false));
+    }
+    return out;
+  }
+
+  if (n < 100000000) {
+    const wan = Math.floor(n / 10000);
+    const rem = n % 10000;
+    const out = [...expandIntegerToNaturalCjk(wan, true), '萬'];
+    if (rem === 0) return out;
+    if (rem < 1000) {
+      out.push('零', ...expandIntegerToNaturalCjk(rem, true));
+    } else {
+      out.push(...expandIntegerToNaturalCjk(rem, false));
+    }
+    return out;
+  }
+
+  return expandDigitByDigit(String(n));
+}
+
+function expandDigitByDigit(str: string): string[] {
   const chars: string[] = [];
-  for (const ch of numStr) {
+  for (const ch of str) {
     if (DIGIT_TO_CJK[ch]) {
       chars.push(DIGIT_TO_CJK[ch]);
     } else if (ch === '.') {
@@ -112,6 +179,86 @@ function expandNumberToCjkChars(numStr: string): string[] {
     }
   }
   return chars;
+}
+
+/**
+ * Expand a numeric string (with optional commas, decimal point, or trailing '%')
+ * into spoken CJK tokens matching natural Mandarin speech:
+ * - Natural cardinals: 10->十, 15->十五, 20->二十, 35->三十五, 100->一百, 105->一百零五
+ * - Years / digit-by-digit codes: 2026->二零二六, 0912->零九一二
+ * - Decimals: 3.14->三點一四, 15.5->十五點五
+ * - Percentages: 30%->百分之三十, 3.5%->百分之三點五, standalone %->百分比
+ */
+export function expandNumberToCjkChars(numStr: string, nextChar?: string): string[] {
+  const trimmed = numStr.trim();
+  if (!trimmed) return [];
+
+  if (trimmed === '%') {
+    return ['百', '分', '比'];
+  }
+
+  if (trimmed.endsWith('%')) {
+    const inner = trimmed.slice(0, -1);
+    const innerChars = expandNumberToCjkChars(inner);
+    return innerChars.length > 0 ? ['百', '分', '之', ...innerChars] : ['百', '分', '比'];
+  }
+
+  const hasComma = trimmed.includes(',');
+  const cleaned = trimmed.replace(/,/g, '');
+  const parts = cleaned.split('.');
+
+  // Multi-dot strings (e.g. version numbers like 1.2.3) -> digit-by-digit with 點
+  if (parts.length > 2) {
+    return expandDigitByDigit(cleaned);
+  }
+
+  // Decimal numbers (e.g. 3.14 -> 三點一四, 15.5 -> 十五點五)
+  if (parts.length === 2) {
+    const [intPart, fracPart] = parts;
+    const intChars =
+      intPart.length > 1 && intPart.startsWith('0')
+        ? expandDigitByDigit(intPart)
+        : intPart.length > 0
+        ? expandNumberToCjkChars(intPart)
+        : ['零'];
+    const fracChars = expandDigitByDigit(fracPart);
+    return [...intChars, '點', ...fracChars];
+  }
+
+  const digits = parts[0];
+  if (!/^\d+$/.test(digits)) {
+    return expandDigitByDigit(cleaned);
+  }
+
+  // Leading-zero codes / phone numbers (e.g. 0912, 007, 08) -> digit-by-digit
+  if (digits.length > 1 && digits.startsWith('0')) {
+    return expandDigitByDigit(digits);
+  }
+
+  const val = Number(digits);
+
+  // Four-digit calendar years (1900..2099) without commas: read digit-by-digit (e.g. 2026 -> 二零二六)
+  // Round 2000 without trailing '年' stays cardinal ('二千'); '2000年' becomes '二零零零'
+  if (
+    !hasComma &&
+    digits.length === 4 &&
+    val >= 1900 &&
+    val <= 2099 &&
+    (nextChar === '年' || val % 1000 !== 0)
+  ) {
+    return expandDigitByDigit(digits);
+  }
+
+  // Very long non-round digit sequences (IDs/phone numbers) -> digit-by-digit
+  if (!hasComma && digits.length >= 6 && val % 1000 !== 0) {
+    return expandDigitByDigit(digits);
+  }
+
+  if (val >= 0 && val < 100000000) {
+    return expandIntegerToNaturalCjk(val, true);
+  }
+
+  return expandDigitByDigit(digits);
 }
 
 /**
@@ -127,12 +274,12 @@ export function parseScript(rawText: string): ParsedScript {
   // Master regex matching:
   // 1. Stage cues: [...] or 【...】
   // 2. Single CJK character
-  // 3. Numbers (integers or decimals, optionally with commas like 1,000)
+  // 3. Numbers (integers, decimals, comma-grouped numbers, optional trailing %) or standalone %
   // 4. English/Latin words (including contractions like don't or hyphenated words like AI-powered)
   // 5. Whitespace
   // 6. Any other punctuation / symbol
   const TOKEN_RE =
-    /(\[[^\]\n]*\]|【[^】\n]*】)|([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])|(\d+(?:[.,]\d+)*)|([A-Za-z]+(?:['’-][A-Za-z]+)*)|(\s+)|([^\s])/g;
+    /(\[[^\]\n]*\]|【[^】\n]*】)|([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])|(\d+(?:[.,]\d+)*%?|%)|([A-Za-z]+(?:['’-][A-Za-z]+)*)|(\s+)|([^\s])/g;
   const CHAPTER_RE = /^\s*#{1,3}\s+(.+?)\s*$/;
 
   let segCounter = 0;
@@ -176,7 +323,9 @@ export function parseScript(rawText: string): ParsedScript {
           speakableEnd: start + 1,
         });
       } else if (num) {
-        const expanded = expandNumberToCjkChars(num.replace(/,/g, ''));
+        const afterMatch = line.slice(match.index + full.length).trimStart();
+        const nextChar = afterMatch.length > 0 ? afterMatch[0] : undefined;
+        const expanded = expandNumberToCjkChars(num, nextChar);
         if (expanded.length > 0) {
           const start = speakableTokens.length;
           for (const digitChar of expanded) {
@@ -228,15 +377,17 @@ export function parseScript(rawText: string): ParsedScript {
 export function tokenizeTranscript(text: string): SpeakableToken[] {
   const tokens: SpeakableToken[] = [];
   const RE =
-    /([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])|(\d+(?:\.\d+)?)|([A-Za-z]+(?:['’-][A-Za-z]+)*)/g;
+    /([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])|(\d+(?:[.,]\d+)*%?|%)|([A-Za-z]+(?:['’-][A-Za-z]+)*)/g;
 
   let match: RegExpExecArray | null;
   while ((match = RE.exec(text)) !== null) {
-    const [, cjk, num, latin] = match;
+    const [full, cjk, num, latin] = match;
     if (cjk) {
       tokens.push(makeCjkToken(cjk, tokens.length, 'asr', 0));
     } else if (num) {
-      for (const ch of expandNumberToCjkChars(num)) {
+      const afterMatch = text.slice(match.index + full.length).trimStart();
+      const nextChar = afterMatch.length > 0 ? afterMatch[0] : undefined;
+      for (const ch of expandNumberToCjkChars(num, nextChar)) {
         tokens.push(makeCjkToken(ch, tokens.length, 'asr', 0));
       }
     } else if (latin) {

@@ -3,12 +3,20 @@ import {
   DEFAULT_SCROLL_DAMPING_CONFIG,
   commitDomScrollTop,
   computeAdaptiveStiffness,
+  computeDesiredScrollFromCache,
   computeDesiredScrollTarget,
   createScrollControllerState,
+  resetMonotonicFloor,
   stepAutoScroll,
   stepVoiceScroll,
   syncVirtualScrollTop,
 } from './scrollController';
+import { buildLineLayoutCacheFromMeasurements } from './lineLayoutCache';
+import {
+  clearTelemetry,
+  createScrollTelemetryTracker,
+  getTelemetryEvents,
+} from '../utils/telemetry';
 
 describe('scrollController', () => {
   const LINE_HEIGHT = 80; // e.g. 50px font * 1.6 lineHeight
@@ -195,5 +203,152 @@ describe('scrollController', () => {
       intraLineProgress: 0.5,
     });
     expect(interpolated).toBe(450); // + 0.5 * 80
+  });
+
+  it('enforces monotonic anti-jitter guard during forward voice reading and releases on rewind/jump/manual/reset', () => {
+    const state = createScrollControllerState(0);
+    syncVirtualScrollTop(state, 0);
+    let domTop = 0;
+
+    // Advance forward to desiredScroll = 240
+    for (let i = 0; i < 20; i++) {
+      const step = stepVoiceScroll(state, {
+        desiredScroll: 240,
+        actualScrollTop: domTop,
+        maxScrollTop: 2000,
+        dt: 1 / 60,
+        lineHeightPx: LINE_HEIGHT,
+        monotonicGuard: { enabled: true },
+      });
+      if (step.moved) {
+        domTop = step.nextScrollTop;
+        commitDomScrollTop(state, domTop);
+      }
+    }
+    const peakTop = domTop;
+    expect(peakTop).toBeGreaterThan(235);
+
+    // Minor/moderate backward jitter while reading forward must NOT pull viewport backward
+    const jitter1 = stepVoiceScroll(state, {
+      desiredScroll: 230,
+      actualScrollTop: domTop,
+      maxScrollTop: 2000,
+      dt: 1 / 60,
+      lineHeightPx: LINE_HEIGHT,
+      monotonicGuard: { enabled: true },
+    });
+    expect(jitter1.effectiveDesiredScroll).toBe(240);
+    expect(jitter1.nextScrollTop).toBeGreaterThanOrEqual(peakTop);
+
+    const jitter2 = stepVoiceScroll(state, {
+      desiredScroll: 205,
+      actualScrollTop: domTop,
+      maxScrollTop: 2000,
+      dt: 1 / 60,
+      lineHeightPx: LINE_HEIGHT,
+      monotonicGuard: { enabled: true },
+    });
+    expect(jitter2.effectiveDesiredScroll).toBe(240);
+    expect(jitter2.nextScrollTop).toBeGreaterThanOrEqual(peakTop);
+
+    // Explicit confirmed rewind (allowBackward: true) releases floor and smoothly moves back
+    const rewindStep1 = stepVoiceScroll(state, {
+      desiredScroll: 120,
+      actualScrollTop: domTop,
+      maxScrollTop: 2000,
+      dt: 1 / 60,
+      lineHeightPx: LINE_HEIGHT,
+      monotonicGuard: { enabled: true, allowBackward: true },
+    });
+    expect(rewindStep1.effectiveDesiredScroll).toBe(120);
+    expect(rewindStep1.nextScrollTop).toBeLessThan(peakTop);
+    domTop = rewindStep1.nextScrollTop;
+    commitDomScrollTop(state, domTop);
+
+    // Subsequent frames with allowBackward: false keep converging smoothly to 120 without snapping back to 240
+    for (let i = 0; i < 20; i++) {
+      const s = stepVoiceScroll(state, {
+        desiredScroll: 120,
+        actualScrollTop: domTop,
+        maxScrollTop: 2000,
+        dt: 1 / 60,
+        lineHeightPx: LINE_HEIGHT,
+        monotonicGuard: { enabled: true, allowBackward: false },
+      });
+      if (s.moved) {
+        domTop = s.nextScrollTop;
+        commitDomScrollTop(state, domTop);
+      }
+    }
+    expect(Math.abs(domTop - 120)).toBeLessThan(2);
+
+    // Explicit reset / jumpToToken clears floor cleanly
+    resetMonotonicFloor(state, 0);
+    syncVirtualScrollTop(state, 0);
+    expect(state.virtualScrollTop).toBe(0);
+    expect(state.monotonicFloorScrollTop).toBe(0);
+  });
+
+  it('emits M0 scroll_start and scroll_settled telemetry cleanly during intra-line cached scrolling', () => {
+    clearTelemetry();
+    const cache = buildLineLayoutCacheFromMeasurements(
+      Array.from({ length: 20 }, (_, i) => ({
+        tokenIndex: i,
+        top: 200 + Math.floor(i / 10) * LINE_HEIGHT,
+        height: 60,
+      })),
+      20,
+      LINE_HEIGHT
+    );
+
+    const state = createScrollControllerState(0);
+    syncVirtualScrollTop(state, 0);
+    const tracker = createScrollTelemetryTracker('host');
+    let domTop = 0;
+    let now = 1000;
+
+    // Move within line 0 from cursor 0 -> cursor 4 (intra-line step of 32px)
+    const desired = computeDesiredScrollFromCache({
+      cache,
+      cursor: 4,
+      guideLinePx: 150,
+      lineHeightPx: LINE_HEIGHT,
+      scrollLeadLines: 0,
+      maxScrollTop: 1000,
+    })!;
+
+    for (let frame = 0; frame < 30; frame++) {
+      now += 16.67;
+      const prev = domTop;
+      const step = stepVoiceScroll(state, {
+        desiredScroll: desired,
+        actualScrollTop: prev,
+        maxScrollTop: 1000,
+        dt: 1 / 60,
+        lineHeightPx: LINE_HEIGHT,
+        monotonicGuard: { enabled: true },
+      });
+      if (step.moved) {
+        domTop = step.nextScrollTop;
+        commitDomScrollTop(state, domTop);
+      }
+      tracker.observe({
+        desiredScroll: step.effectiveDesiredScroll,
+        prevScrollTop: prev,
+        afterScrollTop: domTop,
+        maxScroll: 1000,
+        cursor: 4,
+        missStreak: 0,
+        mode: 'voice',
+        cycleId: 1,
+        t_result: 990,
+        t_cursor: 992,
+        now,
+      });
+    }
+
+    const events = getTelemetryEvents();
+    expect(events.map((e) => e.type)).toEqual(['scroll_start', 'scroll_settled']);
+    expect(events[1].t_scroll_settled! - events[0].t_scroll_start!).toBeLessThanOrEqual(220);
   });
 });

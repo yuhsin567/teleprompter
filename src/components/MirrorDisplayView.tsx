@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -15,9 +15,17 @@ import {
 } from 'lucide-react';
 import { parseScript } from '../engine/tokenizer';
 import {
+  buildLineLayoutCache,
+  createEmptyLineLayoutCache,
+  getRelativeOffsetTop,
+  type LineLayoutCache,
+} from '../engine/lineLayoutCache';
+import {
   commitDomScrollTop,
+  computeDesiredScrollFromCache,
   computeDesiredScrollTarget,
   createScrollControllerState,
+  resetMonotonicFloor,
   stepVoiceScroll,
   syncVirtualScrollTop,
 } from '../engine/scrollController';
@@ -57,16 +65,6 @@ const THEME_STYLES = {
   },
 } as const;
 
-function getRelativeOffsetTop(el: HTMLElement, ancestor: HTMLElement): number {
-  let top = 0;
-  let node: HTMLElement | null = el;
-  while (node && node !== ancestor) {
-    top += node.offsetTop;
-    node = node.offsetParent as HTMLElement | null;
-  }
-  return top;
-}
-
 /**
  * Full-screen synchronized secondary teleprompter display for multi-iPad / multi-camera shoots.
  * Mirrors script text, voice cursor, auto-scroll progress, theme, and typography from the Host
@@ -95,6 +93,9 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   const syncedRef = useRef<RemoteSyncState | null>(null);
   syncedRef.current = synced;
   const scrollStateRef = useRef(createScrollControllerState(0));
+  const lineCacheRef = useRef<LineLayoutCache>(createEmptyLineLayoutCache());
+  const allowBackwardScrollRef = useRef(false);
+  const lastMirrorScrollCursorRef = useRef<number | null>(null);
   const prevMirrorCursorRef = useRef<number | null>(null);
   const mirrorCycleSeqRef = useRef(0);
   const mirrorCycleRef = useRef<{
@@ -129,6 +130,16 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
         setStatusMessage(msg ?? '');
       },
       onState: (state) => {
+        if (
+          state.mode !== 'voice' ||
+          (lastMirrorScrollCursorRef.current !== null &&
+            state.cursor < lastMirrorScrollCursorRef.current)
+        ) {
+          resetMonotonicFloor(scrollStateRef.current, 0);
+          allowBackwardScrollRef.current = true;
+        }
+        lastMirrorScrollCursorRef.current = state.cursor;
+
         if (isTelemetryEnabled() && state.cursor !== prevMirrorCursorRef.current) {
           prevMirrorCursorRef.current = state.cursor;
           const tCursor = performance.now();
@@ -161,6 +172,83 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   }, [roomCode, connectAttempt]);
 
   const parsed = useMemo(() => parseScript(synced?.content ?? ''), [synced?.content]);
+  const parsedRef = useRef(parsed);
+  parsedRef.current = parsed;
+
+  const isConnected = status === 'connected' && synced !== null;
+  const mirrorH = localMirrorH !== null ? localMirrorH : (synced?.mirrorHorizontal ?? false);
+  const mirrorV = localMirrorV !== null ? localMirrorV : (synced?.mirrorVertical ?? false);
+
+  const rebuildLineCache = useCallback(() => {
+    const container = scrollRef.current;
+    const state = syncedRef.current;
+    const linePx = state ? state.fontSize * state.lineHeight : 0;
+    lineCacheRef.current = buildLineLayoutCache(
+      parsedRef.current.speakableTokens,
+      segRefs.current,
+      container,
+      linePx
+    );
+    resetMonotonicFloor(scrollStateRef.current, 0);
+    allowBackwardScrollRef.current = true;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isConnected) {
+      lineCacheRef.current = createEmptyLineLayoutCache();
+      return;
+    }
+    rebuildLineCache();
+  }, [
+    isConnected,
+    parsed,
+    synced?.fontSize,
+    synced?.lineHeight,
+    synced?.contentWidth,
+    synced?.guideLinePosition,
+    mirrorH,
+    mirrorV,
+    rebuildLineCache,
+  ]);
+
+  useEffect(() => {
+    resetMonotonicFloor(scrollStateRef.current, 0);
+    allowBackwardScrollRef.current = true;
+  }, [synced?.scrollLeadLines]);
+
+  useEffect(() => {
+    if (!isConnected) return;
+    const container = scrollRef.current;
+    if (!container) return;
+
+    let cancelled = false;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        if (!cancelled) {
+          rebuildLineCache();
+        }
+      });
+      observer.observe(container);
+      const contentEl = container.firstElementChild;
+      if (contentEl) {
+        observer.observe(contentEl);
+      }
+    }
+
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) {
+          rebuildLineCache();
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+    };
+  }, [isConnected, parsed, rebuildLineCache]);
 
   // 60fps/120fps damped smooth scroll tracking Host cursor (voice) or scrollRatio (auto/manual)
   useEffect(() => {
@@ -184,19 +272,41 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
         const linePx = state.fontSize * state.lineHeight;
 
         if (state.mode === 'voice' && parsed.speakableTokens.length > 0) {
-          const targetIdx = Math.min(state.cursor, parsed.speakableTokens.length - 1);
-          const segId = parsed.speakableTokens[targetIdx]?.segmentId;
-          const el = segId ? segRefs.current.get(segId) : undefined;
-          if (el) {
-            const guidePx = container.clientHeight * (state.guideLinePosition / 100);
-            const elTop = getRelativeOffsetTop(el, container);
-            desiredScroll = computeDesiredScrollTarget({
-              elementTop: elTop,
-              elementHeight: el.offsetHeight,
-              guideLinePx: guidePx,
-              lineHeightPx: linePx,
-              scrollLeadLines: state.scrollLeadLines,
-            });
+          const guidePx = container.clientHeight * (state.guideLinePosition / 100);
+
+          if (lineCacheRef.current.lines.length === 0 && segRefs.current.size > 0) {
+            lineCacheRef.current = buildLineLayoutCache(
+              parsed.speakableTokens,
+              segRefs.current,
+              container,
+              linePx
+            );
+          }
+
+          desiredScroll = computeDesiredScrollFromCache({
+            cache: lineCacheRef.current,
+            cursor: state.cursor,
+            guideLinePx: guidePx,
+            lineHeightPx: linePx,
+            scrollLeadLines: state.scrollLeadLines,
+            maxScrollTop: maxScroll,
+          });
+
+          if (desiredScroll === null) {
+            const targetIdx = Math.min(state.cursor, parsed.speakableTokens.length - 1);
+            const segId = parsed.speakableTokens[targetIdx]?.segmentId;
+            const el = segId ? segRefs.current.get(segId) : undefined;
+            if (el) {
+              const elTop = getRelativeOffsetTop(el, container);
+              desiredScroll = computeDesiredScrollTarget({
+                elementTop: elTop,
+                elementHeight: el.offsetHeight,
+                guideLinePx: guidePx,
+                lineHeightPx: linePx,
+                scrollLeadLines: state.scrollLeadLines,
+                maxScrollTop: maxScroll,
+              });
+            }
           }
         } else {
           desiredScroll = maxScroll * Math.max(0, Math.min(1, state.scrollRatio));
@@ -204,13 +314,21 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
 
         if (desiredScroll !== null) {
           const prevScrollTop = container.scrollTop;
+          const allowBackward = allowBackwardScrollRef.current;
           const step = stepVoiceScroll(scrollStateRef.current, {
             desiredScroll,
             actualScrollTop: prevScrollTop,
             maxScrollTop: maxScroll,
             dt,
             lineHeightPx: linePx,
+            monotonicGuard: {
+              enabled: state.mode === 'voice',
+              allowBackward,
+            },
           });
+          if (allowBackward) {
+            allowBackwardScrollRef.current = false;
+          }
           if (step.moved) {
             container.scrollTop = step.nextScrollTop;
             commitDomScrollTop(scrollStateRef.current, container.scrollTop);
@@ -219,7 +337,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
           if (isTelemetryEnabled()) {
             const cycle = mirrorCycleRef.current;
             scrollTracker.observe({
-              desiredScroll,
+              desiredScroll: step.effectiveDesiredScroll,
               prevScrollTop,
               afterScrollTop: container.scrollTop,
               maxScroll,
@@ -240,8 +358,6 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   }, [parsed.speakableTokens]);
 
   const theme = THEME_STYLES[synced?.theme ?? 'obsidian'];
-  const mirrorH = localMirrorH !== null ? localMirrorH : (synced?.mirrorHorizontal ?? false);
-  const mirrorV = localMirrorV !== null ? localMirrorV : (synced?.mirrorVertical ?? false);
 
   const mirrorTransform = [
     mirrorH ? 'scaleX(-1)' : '',
@@ -250,7 +366,6 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
     .filter(Boolean)
     .join(' ');
 
-  const isConnected = status === 'connected' && synced !== null;
   const progressPct =
     synced && synced.speakableCount > 0
       ? Math.min(100, Math.round((synced.cursor / synced.speakableCount) * 100))

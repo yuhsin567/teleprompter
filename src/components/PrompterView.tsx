@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -25,14 +25,26 @@ import {
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import { parseScript } from '../engine/tokenizer';
 import {
+  alignDualTrackTranscript,
   alignSpokenText,
   computeExtraLookahead,
+  createDualTrackTranscriptState,
   nextConsecutiveMisses,
+  resetDualTrackTranscriptState,
 } from '../engine/aligner';
 import {
+  buildLineLayoutCache,
+  createEmptyLineLayoutCache,
+  findNearestTokenAtY,
+  getRelativeOffsetTop,
+  type LineLayoutCache,
+} from '../engine/lineLayoutCache';
+import {
   commitDomScrollTop,
+  computeDesiredScrollFromCache,
   computeDesiredScrollTarget,
   createScrollControllerState,
+  resetMonotonicFloor,
   stepAutoScroll,
   stepVoiceScroll,
   syncVirtualScrollTop,
@@ -52,7 +64,7 @@ import {
   isTelemetryEnabled,
   recordTelemetry,
 } from '../utils/telemetry';
-import type { PrompterMode, SpeechStatus } from '../types/teleprompter';
+import type { PrompterMode, SpeechResultEvent, SpeechStatus } from '../types/teleprompter';
 import type {
   RemoteCommand,
   RemoteConnectionStatus,
@@ -91,20 +103,6 @@ function formatClock(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
   const secs = Math.floor(totalSeconds % 60);
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-}
-
-/**
- * Compute an element's vertical offset relative to an ancestor container,
- * independent of CSS scale/mirror transforms.
- */
-function getRelativeOffsetTop(el: HTMLElement, ancestor: HTMLElement): number {
-  let top = 0;
-  let node: HTMLElement | null = el;
-  while (node && node !== ancestor) {
-    top += node.offsetTop;
-    node = node.offsetParent as HTMLElement | null;
-  }
-  return top;
 }
 
 export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
@@ -187,6 +185,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const micLevelRef = useRef(0);
   const vuBarRefs = useRef<Array<HTMLDivElement | null>>([]);
   const scrollStateRef = useRef(createScrollControllerState(0));
+  const lineCacheRef = useRef<LineLayoutCache>(createEmptyLineLayoutCache());
+  const dualTrackStateRef = useRef(createDualTrackTranscriptState());
+  const allowBackwardScrollRef = useRef(false);
+  const manualScrollPendingRef = useRef(false);
+  const programmaticScrollTsRef = useRef(0);
+  const lastProgrammaticScrollTopRef = useRef(0);
   const isTouchScrollingRef = useRef(false);
   const touchStartYRef = useRef<number | null>(null);
   const touchMovedRef = useRef(false);
@@ -337,12 +341,82 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     return () => window.clearInterval(id);
   }, [isRunning]);
 
+  // Rebuild visual line layout cache when script, typography, layout, or container size changes
+  const rebuildLineCache = useCallback(() => {
+    const container = scrollRef.current;
+    const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
+    lineCacheRef.current = buildLineLayoutCache(
+      parsedRef.current.speakableTokens,
+      segRefs.current,
+      container,
+      linePx
+    );
+    resetMonotonicFloor(scrollStateRef.current, 0);
+    allowBackwardScrollRef.current = true;
+  }, []);
+
+  useLayoutEffect(() => {
+    rebuildLineCache();
+  }, [
+    parsed,
+    settings.fontSize,
+    settings.lineHeight,
+    settings.contentWidth,
+    settings.guideLinePosition,
+    settings.mirrorHorizontal,
+    settings.mirrorVertical,
+    rebuildLineCache,
+  ]);
+
+  useEffect(() => {
+    resetDualTrackTranscriptState(dualTrackStateRef.current);
+  }, [parsed]);
+
+  useEffect(() => {
+    resetMonotonicFloor(scrollStateRef.current, 0);
+    allowBackwardScrollRef.current = true;
+  }, [settings.scrollLeadLines]);
+
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+
+    let cancelled = false;
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        if (!cancelled) {
+          rebuildLineCache();
+        }
+      });
+      observer.observe(container);
+      const contentEl = container.firstElementChild;
+      if (contentEl) {
+        observer.observe(contentEl);
+      }
+    }
+
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) {
+          rebuildLineCache();
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+    };
+  }, [parsed, rebuildLineCache]);
+
   // Core voice alignment handler (shared by Web Speech API & Simulator)
   const processSpokenText = useCallback(
     (
       spokenText: string,
       receivedAt?: number,
-      source: 'asr' | 'simulator' = 'asr'
+      source: 'asr' | 'simulator' = 'asr',
+      speechEvent?: SpeechResultEvent
     ) => {
       const telemetryOn = isTelemetryEnabled();
       const tResult = telemetryOn ? (receivedAt ?? performance.now()) : 0;
@@ -363,13 +437,24 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       setLiveTranscript(spokenText);
       const prevCursor = cursorRef.current;
       const extraLookahead = computeExtraLookahead(consecutiveMissesRef.current);
-      const result = alignSpokenText(
-        parsed.speakableTokens,
-        prevCursor,
-        spokenText,
-        settingsRef.current.sensitivity,
-        extraLookahead
-      );
+      const result = speechEvent
+        ? alignDualTrackTranscript(
+            parsed.speakableTokens,
+            prevCursor,
+            speechEvent,
+            settingsRef.current.sensitivity,
+            extraLookahead,
+            dualTrackStateRef.current,
+            { consecutiveMisses: consecutiveMissesRef.current }
+          )
+        : alignSpokenText(
+            parsed.speakableTokens,
+            prevCursor,
+            spokenText,
+            settingsRef.current.sensitivity,
+            extraLookahead,
+            { consecutiveMisses: consecutiveMissesRef.current }
+          );
 
       const hasCursorMoved = result.matched && result.newCursor !== prevCursor;
       consecutiveMissesRef.current = nextConsecutiveMisses(
@@ -379,6 +464,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       );
 
       if (hasCursorMoved) {
+        if (result.newCursor < prevCursor) {
+          // Confirmed high-confidence rewind: release monotonic anti-jitter floor immediately
+          resetMonotonicFloor(scrollStateRef.current, 0);
+          allowBackwardScrollRef.current = true;
+        }
         cursorRef.current = result.newCursor;
         setCursor(result.newCursor);
         setIsAligned(true);
@@ -455,6 +545,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     hasObservedMicSignalRef.current = false;
     lastVoicePeakTsRef.current = performance.now();
     suppressedSpeechCountRef.current = 0;
+    resetDualTrackTranscriptState(dualTrackStateRef.current);
 
     const useExclusiveAppleSpeech =
       isAppleMobileBrowser() && settingsRef.current.speechEngine === 'browser';
@@ -502,7 +593,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           } else {
             suppressedSpeechCountRef.current = 0;
           }
-          processSpokenText(evt.combinedTranscript, tResult, 'asr');
+          processSpokenText(evt.combinedTranscript, tResult, 'asr', evt);
         }
       },
       onStatusChange: (status, message) => {
@@ -558,6 +649,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setStatusMessage('');
     paceSamplesRef.current = [];
     setLiveWpm(null);
+    resetDualTrackTranscriptState(dualTrackStateRef.current);
   }, [updateVuMeterDom]);
 
   const cancelCountdown = useCallback(() => {
@@ -575,6 +667,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       if (isRunningRef.current) {
         // Already primed during countdown on iOS/iPadOS — just flush pre-countdown buffer
         speechProviderRef.current?.clearBufferOnly?.();
+        resetDualTrackTranscriptState(dualTrackStateRef.current);
         paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
       } else {
         void startVoiceTracking();
@@ -640,6 +733,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     (nextMode: PrompterMode) => {
       if (nextMode === modeRef.current) return;
       cancelCountdown();
+      if (wheelSyncTimerRef.current !== null) {
+        window.clearTimeout(wheelSyncTimerRef.current);
+        wheelSyncTimerRef.current = null;
+      }
+      manualScrollPendingRef.current = false;
       // Stop active voice session when leaving voice mode
       if (modeRef.current === 'voice' && isRunningRef.current) {
         stopVoiceTracking();
@@ -647,6 +745,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         isRunningRef.current = false;
         setIsRunning(false);
       }
+      resetMonotonicFloor(scrollStateRef.current, 0);
+      allowBackwardScrollRef.current = true;
       setMode(nextMode);
     },
     [cancelCountdown, stopVoiceTracking]
@@ -658,14 +758,19 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         window.clearTimeout(wheelSyncTimerRef.current);
         wheelSyncTimerRef.current = null;
       }
+      manualScrollPendingRef.current = false;
       const clamped = Math.max(0, Math.min(parsed.speakableTokens.length, tokenIndex));
       cursorRef.current = clamped;
       setCursor(clamped);
       consecutiveMissesRef.current = 0;
       manualScrollUntilRef.current = 0;
       explicitVoiceScrollRef.current = true;
+      allowBackwardScrollRef.current = true;
+      resetDualTrackTranscriptState(dualTrackStateRef.current);
       if (scrollRef.current) {
         syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+      } else {
+        resetMonotonicFloor(scrollStateRef.current, 0);
       }
       setLiveTranscript('');
       setIsAligned(false);
@@ -684,18 +789,40 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
   const handleReset = useCallback(() => {
     cancelCountdown();
-    jumpToToken(0);
+    if (wheelSyncTimerRef.current !== null) {
+      window.clearTimeout(wheelSyncTimerRef.current);
+      wheelSyncTimerRef.current = null;
+    }
+    manualScrollPendingRef.current = false;
+    isTouchScrollingRef.current = false;
+    manualScrollUntilRef.current = 0;
+    explicitVoiceScrollRef.current = false;
+    allowBackwardScrollRef.current = true;
+    cursorRef.current = 0;
+    setCursor(0);
+    consecutiveMissesRef.current = 0;
+    resetDualTrackTranscriptState(dualTrackStateRef.current);
     setElapsedSec(0);
     setLiveTranscript('');
     setIsAligned(false);
-    if (!isRunningRef.current) {
-      explicitVoiceScrollRef.current = false;
-    }
+    setSimInput('');
+    paceSamplesRef.current = [{ ts: performance.now(), cursor: 0 }];
+    setLiveWpm(null);
+
+    // Directly reset scrollTop & accumulator without smooth-scroll animation competing against rAF
+    resetMonotonicFloor(scrollStateRef.current, 0);
+    syncVirtualScrollTop(scrollStateRef.current, 0);
     if (scrollRef.current) {
-      syncVirtualScrollTop(scrollStateRef.current, 0);
-      scrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      scrollRef.current.scrollTop = 0;
+      programmaticScrollTsRef.current = performance.now();
+      lastProgrammaticScrollTopRef.current = scrollRef.current.scrollTop;
+      commitDomScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
     }
-  }, [cancelCountdown, jumpToToken]);
+
+    if (modeRef.current === 'voice' && isRunningRef.current) {
+      speechProviderRef.current?.resetContext();
+    }
+  }, [cancelCountdown]);
 
   const jumpRelativeChapter = useCallback(
     (direction: -1 | 1) => {
@@ -860,7 +987,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     }
   }, []);
 
-  // Re-anchor cursor to the segment currently aligned with the reading guide line after manual wheel scroll
+  // Re-anchor cursor to the segment currently aligned with the reading guide line after manual scroll stops
   const syncCursorToViewport = useCallback(() => {
     const container = scrollRef.current;
     if (!container || parsed.speakableTokens.length === 0) return;
@@ -869,23 +996,27 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       container.scrollTop +
       container.clientHeight * (settingsRef.current.guideLinePosition / 100);
 
-    let bestIndex = cursorRef.current;
-    let bestDist = Infinity;
+    let bestIndex = findNearestTokenAtY(lineCacheRef.current, guideY);
 
-    // Sample unique segment elements
-    const seen = new Set<string>();
-    for (const token of parsed.speakableTokens) {
-      if (seen.has(token.segmentId)) continue;
-      seen.add(token.segmentId);
+    if (bestIndex === null) {
+      bestIndex = cursorRef.current;
+      let bestDist = Infinity;
 
-      const el = segRefs.current.get(token.segmentId);
-      if (!el) continue;
+      // Fallback when layout cache is not yet populated
+      const seen = new Set<string>();
+      for (const token of parsed.speakableTokens) {
+        if (seen.has(token.segmentId)) continue;
+        seen.add(token.segmentId);
 
-      const elCenter = getRelativeOffsetTop(el, container) + el.offsetHeight / 2;
-      const dist = Math.abs(elCenter - guideY);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIndex = token.index;
+        const el = segRefs.current.get(token.segmentId);
+        if (!el) continue;
+
+        const elCenter = getRelativeOffsetTop(el, container) + el.offsetHeight / 2;
+        const dist = Math.abs(elCenter - guideY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIndex = token.index;
+        }
       }
     }
 
@@ -893,11 +1024,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     cursorRef.current = bestIndex;
     setCursor(bestIndex);
     consecutiveMissesRef.current = 0;
+    resetMonotonicFloor(scrollStateRef.current, 0);
+    allowBackwardScrollRef.current = true;
+    syncVirtualScrollTop(scrollStateRef.current, container.scrollTop);
 
     if (
       bestIndex !== prevCursor &&
       (bestIndex < prevCursor || Math.abs(bestIndex - prevCursor) >= 3)
     ) {
+      resetDualTrackTranscriptState(dualTrackStateRef.current);
       setLiveTranscript('');
       setIsAligned(false);
       setSimInput('');
@@ -909,21 +1044,31 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     }
   }, [parsed.speakableTokens]);
 
+  const scheduleManualCursorSync = useCallback(
+    (delayMs = 300) => {
+      if (wheelSyncTimerRef.current !== null) {
+        window.clearTimeout(wheelSyncTimerRef.current);
+      }
+      wheelSyncTimerRef.current = window.setTimeout(() => {
+        wheelSyncTimerRef.current = null;
+        manualScrollPendingRef.current = false;
+        if (modeRef.current === 'voice') {
+          syncCursorToViewport();
+        }
+      }, delayMs);
+    },
+    [syncCursorToViewport]
+  );
+
   const handleWheel = useCallback(() => {
+    manualScrollPendingRef.current = true;
     manualScrollUntilRef.current = performance.now() + 1200;
     explicitVoiceScrollRef.current = false;
     if (scrollRef.current) {
       syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
     }
-    if (modeRef.current === 'voice') {
-      if (wheelSyncTimerRef.current !== null) {
-        window.clearTimeout(wheelSyncTimerRef.current);
-      }
-      wheelSyncTimerRef.current = window.setTimeout(() => {
-        syncCursorToViewport();
-      }, 260);
-    }
-  }, [syncCursorToViewport]);
+    scheduleManualCursorSync(280);
+  }, [scheduleManualCursorSync]);
 
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 1) {
@@ -946,6 +1091,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         Math.abs(e.touches[0].clientY - touchStartYRef.current) > 4
       ) {
         touchMovedRef.current = true;
+        manualScrollPendingRef.current = true;
       }
       manualScrollUntilRef.current = performance.now() + 1200;
       explicitVoiceScrollRef.current = false;
@@ -970,28 +1116,66 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
         }
         if (hadMoved) {
+          manualScrollPendingRef.current = true;
           manualScrollUntilRef.current = performance.now() + 1200;
-          if (modeRef.current === 'voice') {
-            if (wheelSyncTimerRef.current !== null) {
-              window.clearTimeout(wheelSyncTimerRef.current);
-            }
-            wheelSyncTimerRef.current = window.setTimeout(() => {
-              syncCursorToViewport();
-            }, 320);
-          }
+          scheduleManualCursorSync(300);
+        } else {
+          manualScrollPendingRef.current = false;
         }
       }
     },
-    [syncCursorToViewport]
+    [scheduleManualCursorSync]
   );
 
-  // 60fps/120fps smooth scroll engine (adaptive stiffness damping + floating-point accumulator)
+  // Debounce inertial momentum scrolling (especially iPadOS 600-1200ms flick glide)
+  // so cursor re-anchoring waits until viewport movement truly settles (~300ms after last scroll).
+  const handleContainerScroll = useCallback(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const now = performance.now();
+    const currentTop = container.scrollTop;
+
+    // Ignore scroll events emitted by our own rAF or handleReset scrollTop writes
+    const isProgrammatic =
+      !isTouchScrollingRef.current &&
+      !manualScrollPendingRef.current &&
+      now - programmaticScrollTsRef.current < 80 &&
+      Math.abs(currentTop - lastProgrammaticScrollTopRef.current) <= 2;
+    if (isProgrammatic) {
+      return;
+    }
+
+    if (isTouchScrollingRef.current) {
+      syncVirtualScrollTop(scrollStateRef.current, currentTop);
+      return;
+    }
+
+    if (manualScrollPendingRef.current) {
+      manualScrollUntilRef.current = now + 900;
+      explicitVoiceScrollRef.current = false;
+      syncVirtualScrollTop(scrollStateRef.current, currentTop);
+      scheduleManualCursorSync(300);
+      return;
+    }
+
+    // External user scroll (e.g. desktop scrollbar drag without wheel/touch events)
+    if (Math.abs(currentTop - lastProgrammaticScrollTopRef.current) > 2) {
+      manualScrollPendingRef.current = true;
+      manualScrollUntilRef.current = now + 900;
+      explicitVoiceScrollRef.current = false;
+      syncVirtualScrollTop(scrollStateRef.current, currentTop);
+      scheduleManualCursorSync(300);
+    }
+  }, [scheduleManualCursorSync]);
+
+  // 60fps/120fps smooth scroll engine (line cache + intra-line interpolation + monotonic anti-jitter + adaptive damping)
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
     const scrollTracker = createScrollTelemetryTracker('host');
     if (scrollRef.current) {
       syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+      lastProgrammaticScrollTopRef.current = scrollRef.current.scrollTop;
     }
 
     const frame = (now: number) => {
@@ -1003,7 +1187,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         const currentMode = modeRef.current;
         const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
         const manualOverrideActive =
-          isTouchScrollingRef.current || now <= manualScrollUntilRef.current;
+          isTouchScrollingRef.current ||
+          manualScrollPendingRef.current ||
+          now <= manualScrollUntilRef.current;
         const shouldVoiceFollow =
           (isRunningRef.current || explicitVoiceScrollRef.current) &&
           !manualOverrideActive;
@@ -1011,33 +1197,68 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         if (currentMode === 'voice' && shouldVoiceFollow) {
           const tokens = parsed.speakableTokens;
           if (tokens.length > 0) {
-            const targetIdx = Math.min(cursorRef.current, tokens.length - 1);
-            const segId = tokens[targetIdx]?.segmentId;
-            const el = segId ? segRefs.current.get(segId) : undefined;
+            const guidePx =
+              container.clientHeight * (settingsRef.current.guideLinePosition / 100);
+            const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
 
-            if (el) {
-              const guidePx =
-                container.clientHeight * (settingsRef.current.guideLinePosition / 100);
-              const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
-              const elTop = getRelativeOffsetTop(el, container);
-              const desiredScroll = computeDesiredScrollTarget({
-                elementTop: elTop,
-                elementHeight: el.offsetHeight,
-                guideLinePx: guidePx,
-                lineHeightPx: linePx,
-                scrollLeadLines: settingsRef.current.scrollLeadLines,
-              });
+            // Lazily warm cache once if mounted before layout effect finished
+            if (lineCacheRef.current.lines.length === 0 && segRefs.current.size > 0) {
+              lineCacheRef.current = buildLineLayoutCache(
+                tokens,
+                segRefs.current,
+                container,
+                linePx
+              );
+            }
 
+            let desiredScroll = computeDesiredScrollFromCache({
+              cache: lineCacheRef.current,
+              cursor: cursorRef.current,
+              guideLinePx: guidePx,
+              lineHeightPx: linePx,
+              scrollLeadLines: settingsRef.current.scrollLeadLines,
+              maxScrollTop: maxScroll,
+            });
+
+            // Safe fallback if cache is still unavailable (e.g. unmeasured DOM in headless stub)
+            if (desiredScroll === null) {
+              const targetIdx = Math.min(cursorRef.current, tokens.length - 1);
+              const segId = tokens[targetIdx]?.segmentId;
+              const el = segId ? segRefs.current.get(segId) : undefined;
+              if (el) {
+                const elTop = getRelativeOffsetTop(el, container);
+                desiredScroll = computeDesiredScrollTarget({
+                  elementTop: elTop,
+                  elementHeight: el.offsetHeight,
+                  guideLinePx: guidePx,
+                  lineHeightPx: linePx,
+                  scrollLeadLines: settingsRef.current.scrollLeadLines,
+                  maxScrollTop: maxScroll,
+                });
+              }
+            }
+
+            if (desiredScroll !== null) {
               const prevScrollTop = container.scrollTop;
+              const allowBackward = allowBackwardScrollRef.current;
               const step = stepVoiceScroll(scrollStateRef.current, {
                 desiredScroll,
                 actualScrollTop: prevScrollTop,
                 maxScrollTop: maxScroll,
                 dt,
                 lineHeightPx: linePx,
+                monotonicGuard: {
+                  enabled: true,
+                  allowBackward,
+                },
               });
+              if (allowBackward) {
+                allowBackwardScrollRef.current = false;
+              }
               if (step.moved) {
                 container.scrollTop = step.nextScrollTop;
+                programmaticScrollTsRef.current = now;
+                lastProgrammaticScrollTopRef.current = container.scrollTop;
                 commitDomScrollTop(scrollStateRef.current, container.scrollTop);
               }
               if (step.settled && !isRunningRef.current) {
@@ -1047,7 +1268,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               if (isTelemetryEnabled()) {
                 const cycle = telemetryCycleRef.current;
                 scrollTracker.observe({
-                  desiredScroll,
+                  desiredScroll: step.effectiveDesiredScroll,
                   prevScrollTop,
                   afterScrollTop: container.scrollTop,
                   maxScroll,
@@ -1074,6 +1295,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           });
           if (step.moved) {
             container.scrollTop = step.nextScrollTop;
+            programmaticScrollTsRef.current = now;
+            lastProgrammaticScrollTopRef.current = container.scrollTop;
             commitDomScrollTop(scrollStateRef.current, container.scrollTop);
           }
           if (step.reachedEnd) {
@@ -1082,6 +1305,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         } else {
           // Keep virtual accumulator synced while paused, manual mode, or user wheel/touch scrolling
           syncVirtualScrollTop(scrollStateRef.current, container.scrollTop);
+          lastProgrammaticScrollTopRef.current = container.scrollTop;
         }
 
         // In auto/manual modes, broadcast scrollRatio (~12 Hz) so secondary iPads stay in lockstep
@@ -1676,6 +1900,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         {/* Scrollable Script Container */}
         <div
           ref={scrollRef}
+          onScroll={handleContainerScroll}
           onWheel={handleWheel}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
