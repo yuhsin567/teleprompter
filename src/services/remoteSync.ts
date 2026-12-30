@@ -5,6 +5,11 @@ import type {
   RemoteMessage,
   RemoteSyncState,
 } from '../types/remote';
+import {
+  isTelemetryEnabled,
+  measurePayloadBytes,
+  recordTelemetry,
+} from '../utils/telemetry';
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PEER_PREFIX = 'flowprompt-rm-';
@@ -127,10 +132,19 @@ export class RemoteHostSession {
         this.connections.add(conn);
         this.emitStatus();
         // Immediately push full current state to newly connected remote
-        this.sendTo(conn, {
-          kind: 'state',
-          payload: this.callbacks.getLatestState(),
-        });
+        const initialState = this.callbacks.getLatestState();
+        const initialMsg: RemoteMessage = { kind: 'state', payload: initialState };
+        this.sendTo(conn, initialMsg);
+        if (isTelemetryEnabled()) {
+          recordTelemetry({
+            type: 'peer_broadcast',
+            role: 'host',
+            cursor: initialState.cursor,
+            mode: initialState.mode,
+            peerPayloadBytes: measurePayloadBytes(initialMsg),
+            peerCount: 1,
+          });
+        }
       });
 
       conn.on('data', (raw) => {
@@ -138,10 +152,19 @@ export class RemoteHostSession {
         const msg = raw as RemoteMessage | undefined;
         if (msg && msg.kind === 'command' && msg.payload) {
           if (msg.payload.type === 'request-state') {
-            this.sendTo(conn, {
-              kind: 'state',
-              payload: this.callbacks.getLatestState(),
-            });
+            const latestState = this.callbacks.getLatestState();
+            const stateMsg: RemoteMessage = { kind: 'state', payload: latestState };
+            this.sendTo(conn, stateMsg);
+            if (isTelemetryEnabled()) {
+              recordTelemetry({
+                type: 'peer_broadcast',
+                role: 'host',
+                cursor: latestState.cursor,
+                mode: latestState.mode,
+                peerPayloadBytes: measurePayloadBytes(stateMsg),
+                peerCount: 1,
+              });
+            }
           } else {
             this.callbacks.onCommand(msg.payload);
           }
@@ -205,6 +228,16 @@ export class RemoteHostSession {
     const msg: RemoteMessage = { kind: 'state', payload: state };
     for (const conn of this.connections) {
       this.sendTo(conn, msg);
+    }
+    if (isTelemetryEnabled()) {
+      recordTelemetry({
+        type: 'peer_broadcast',
+        role: 'host',
+        cursor: state.cursor,
+        mode: state.mode,
+        peerPayloadBytes: measurePayloadBytes(msg),
+        peerCount: this.connections.size,
+      });
     }
   }
 

@@ -35,6 +35,11 @@ import {
 } from '../services/audioMonitor';
 import { ScreenWakeLock } from '../services/wakeLock';
 import { RemoteHostSession } from '../services/remoteSync';
+import {
+  createScrollTelemetryTracker,
+  isTelemetryEnabled,
+  recordTelemetry,
+} from '../utils/telemetry';
 import type { PrompterMode, SpeechStatus } from '../types/teleprompter';
 import type {
   RemoteCommand,
@@ -173,6 +178,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const pinchBadgeTimerRef = useRef<number | null>(null);
   const lastScrollBroadcastTsRef = useRef(0);
   const lastBroadcastRatioRef = useRef(-1);
+  const telemetryCycleSeqRef = useRef(0);
+  const telemetryCycleRef = useRef<{
+    id: number;
+    t_result: number;
+    t_cursor: number;
+    cursor: number;
+  } | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -285,7 +297,27 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
   // Core voice alignment handler (shared by Web Speech API & Simulator)
   const processSpokenText = useCallback(
-    (spokenText: string) => {
+    (
+      spokenText: string,
+      receivedAt?: number,
+      source: 'asr' | 'simulator' = 'asr'
+    ) => {
+      const telemetryOn = isTelemetryEnabled();
+      const tResult = telemetryOn ? (receivedAt ?? performance.now()) : 0;
+      if (telemetryOn) {
+        recordTelemetry({
+          type: 'speech_result',
+          role: 'host',
+          ts: tResult,
+          t_result: tResult,
+          cursor: cursorRef.current,
+          scrollTop: scrollRef.current?.scrollTop ?? 0,
+          missStreak: consecutiveMissesRef.current,
+          source,
+          mode: modeRef.current,
+        });
+      }
+
       setLiveTranscript(spokenText);
       const extraLookahead = Math.min(60, consecutiveMissesRef.current * 15);
       const result = alignSpokenText(
@@ -304,6 +336,28 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
         // Update live speaking pace (rolling 14-second window)
         const now = performance.now();
+        if (telemetryOn) {
+          const cycleId = ++telemetryCycleSeqRef.current;
+          telemetryCycleRef.current = {
+            id: cycleId,
+            t_result: tResult,
+            t_cursor: now,
+            cursor: result.newCursor,
+          };
+          recordTelemetry({
+            type: 'cursor_update',
+            role: 'host',
+            ts: now,
+            t_result: tResult,
+            t_cursor: now,
+            cursor: result.newCursor,
+            scrollTop: scrollRef.current?.scrollTop ?? 0,
+            missStreak: consecutiveMissesRef.current,
+            matched: true,
+            source,
+            mode: modeRef.current,
+          });
+        }
         const samples = paceSamplesRef.current;
         samples.push({ ts: now, cursor: result.newCursor });
         while (samples.length > 2 && now - samples[0].ts > 14000) {
@@ -319,6 +373,19 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       } else {
         consecutiveMissesRef.current = Math.min(6, consecutiveMissesRef.current + 1);
         setIsAligned(false);
+        if (telemetryOn) {
+          recordTelemetry({
+            type: 'cursor_update',
+            role: 'host',
+            t_result: tResult,
+            cursor: cursorRef.current,
+            scrollTop: scrollRef.current?.scrollTop ?? 0,
+            missStreak: consecutiveMissesRef.current,
+            matched: false,
+            source,
+            mode: modeRef.current,
+          });
+        }
       }
     },
     [parsed.speakableTokens]
@@ -346,6 +413,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         // Ignore results while 3-2-1 countdown is still active
         if (countdownRef.current !== null) return;
         if (modeRef.current === 'voice' && isRunningRef.current) {
+          const tResult = isTelemetryEnabled() ? performance.now() : undefined;
           // On iOS/iPadOS where we avoid dual getUserMedia lockups, gently animate VU bars on speech activity
           if (useExclusiveAppleSpeech) {
             setMicLevel(0.68);
@@ -366,7 +434,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           ) {
             return;
           }
-          processSpokenText(evt.combinedTranscript);
+          processSpokenText(evt.combinedTranscript, tResult, 'asr');
         }
       },
       onStatusChange: (status, message) => {
@@ -779,6 +847,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
+    const scrollTracker = createScrollTelemetryTracker('host');
 
     const frame = (now: number) => {
       const dt = Math.min(0.08, (now - lastTs) / 1000);
@@ -806,10 +875,27 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                 elTop - guidePx + el.offsetHeight * 0.5 + leadPx
               );
 
-              const diff = desiredScroll - container.scrollTop;
+              const prevScrollTop = container.scrollTop;
+              const diff = desiredScroll - prevScrollTop;
               if (Math.abs(diff) > 0.6) {
                 const factor = 1 - Math.exp(-8.5 * dt);
                 container.scrollTop += diff * factor;
+              }
+
+              if (isTelemetryEnabled()) {
+                const cycle = telemetryCycleRef.current;
+                scrollTracker.observe({
+                  desiredScroll,
+                  prevScrollTop,
+                  afterScrollTop: container.scrollTop,
+                  maxScroll: Math.max(0, container.scrollHeight - container.clientHeight),
+                  cursor: cursorRef.current,
+                  missStreak: consecutiveMissesRef.current,
+                  mode: currentMode,
+                  cycleId: cycle?.id,
+                  t_result: cycle?.t_result,
+                  t_cursor: cycle?.t_cursor,
+                });
               }
             }
           }
@@ -1367,7 +1453,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             onChange={(e) => {
               setSimInput(e.target.value);
               if (e.target.value.trim().length >= 2) {
-                processSpokenText(e.target.value);
+                processSpokenText(e.target.value, undefined, 'simulator');
               }
             }}
             placeholder="在此輸入你講的話（支援同音錯字、跳句），即時觀察提詞機如何跟隨…"
@@ -1420,6 +1506,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         <div
           ref={scrollRef}
           onWheel={handleWheel}
+          data-testid="prompter-scroll-container"
+          data-cursor={cursor}
           className="prompter-scroll-hide relative h-full w-full touch-pan-y overflow-y-auto"
         >
           <div
@@ -1511,6 +1599,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                             if (node) segRefs.current.set(seg.id, node);
                             else segRefs.current.delete(seg.id);
                           }}
+                          data-token-index={start}
+                          data-active={isCurrent ? 'true' : 'false'}
                           onClick={() => jumpToToken(start)}
                           title="點擊從這裡繼續跟隨"
                           className={segClass}

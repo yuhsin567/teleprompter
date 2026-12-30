@@ -16,6 +16,11 @@ import {
 import { parseScript } from '../engine/tokenizer';
 import { normalizeRoomCode, RemoteClientSession } from '../services/remoteSync';
 import { ScreenWakeLock } from '../services/wakeLock';
+import {
+  createScrollTelemetryTracker,
+  isTelemetryEnabled,
+  recordTelemetry,
+} from '../utils/telemetry';
 import type { RemoteConnectionStatus, RemoteSyncState } from '../types/remote';
 
 interface MirrorDisplayViewProps {
@@ -82,6 +87,13 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   const segRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const syncedRef = useRef<RemoteSyncState | null>(null);
   syncedRef.current = synced;
+  const prevMirrorCursorRef = useRef<number | null>(null);
+  const mirrorCycleSeqRef = useRef(0);
+  const mirrorCycleRef = useRef<{
+    id: number;
+    t_cursor: number;
+    cursor: number;
+  } | null>(null);
 
   // Keep secondary iPad screen awake during shoots
   useEffect(() => {
@@ -109,6 +121,26 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
         setStatusMessage(msg ?? '');
       },
       onState: (state) => {
+        if (isTelemetryEnabled() && state.cursor !== prevMirrorCursorRef.current) {
+          prevMirrorCursorRef.current = state.cursor;
+          const tCursor = performance.now();
+          const cycleId = ++mirrorCycleSeqRef.current;
+          mirrorCycleRef.current = {
+            id: cycleId,
+            t_cursor: tCursor,
+            cursor: state.cursor,
+          };
+          recordTelemetry({
+            type: 'cursor_update',
+            role: 'mirror',
+            ts: tCursor,
+            t_cursor: tCursor,
+            cursor: state.cursor,
+            scrollTop: scrollRef.current?.scrollTop ?? 0,
+            source: 'remote',
+            mode: state.mode,
+          });
+        }
         setSynced(state);
       },
     });
@@ -126,6 +158,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
+    const scrollTracker = createScrollTelemetryTracker('mirror');
 
     const frame = (now: number) => {
       const dt = Math.min(0.08, (now - lastTs) / 1000);
@@ -154,10 +187,25 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
         }
 
         if (desiredScroll !== null) {
-          const diff = desiredScroll - container.scrollTop;
+          const prevScrollTop = container.scrollTop;
+          const diff = desiredScroll - prevScrollTop;
           if (Math.abs(diff) > 0.6) {
             const factor = 1 - Math.exp(-9.5 * dt);
             container.scrollTop += diff * factor;
+          }
+
+          if (isTelemetryEnabled()) {
+            const cycle = mirrorCycleRef.current;
+            scrollTracker.observe({
+              desiredScroll,
+              prevScrollTop,
+              afterScrollTop: container.scrollTop,
+              maxScroll: Math.max(0, container.scrollHeight - container.clientHeight),
+              cursor: state.cursor,
+              mode: state.mode,
+              cycleId: cycle?.id,
+              t_cursor: cycle?.t_cursor,
+            });
           }
         }
       }
@@ -370,6 +418,8 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
 
           <div
             ref={scrollRef}
+            data-testid="mirror-scroll-container"
+            data-cursor={synced.cursor}
             className="prompter-scroll-hide relative h-full w-full touch-pan-y overflow-y-auto"
           >
             <div
@@ -450,6 +500,8 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
                               if (node) segRefs.current.set(seg.id, node);
                               else segRefs.current.delete(seg.id);
                             }}
+                            data-token-index={start}
+                            data-active={isCurrent ? 'true' : 'false'}
                             onClick={() =>
                               clientRef.current?.sendCommand({
                                 type: 'jump-token',
