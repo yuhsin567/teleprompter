@@ -24,7 +24,19 @@ import {
 } from 'lucide-react';
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import { parseScript } from '../engine/tokenizer';
-import { alignSpokenText } from '../engine/aligner';
+import {
+  alignSpokenText,
+  computeExtraLookahead,
+  nextConsecutiveMisses,
+} from '../engine/aligner';
+import {
+  commitDomScrollTop,
+  computeDesiredScrollTarget,
+  createScrollControllerState,
+  stepAutoScroll,
+  stepVoiceScroll,
+  syncVirtualScrollTop,
+} from '../engine/scrollController';
 import { WebSpeechProvider, type SpeechProvider } from '../services/speechProvider';
 import { DeepgramSpeechProvider } from '../services/deepgramSpeechProvider';
 import {
@@ -48,6 +60,7 @@ import type {
 } from '../types/remote';
 import { SettingsDrawer } from './SettingsDrawer';
 import { RemotePairingModal } from './RemotePairingModal';
+import { PrompterScriptContent } from './PrompterScriptContent';
 
 interface PrompterViewProps {
   onExit: () => void;
@@ -133,7 +146,6 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const [statusMessage, setStatusMessage] = useState('');
   const [liveTranscript, setLiveTranscript] = useState('');
   const [isAligned, setIsAligned] = useState(false);
-  const [micLevel, setMicLevel] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -171,6 +183,14 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const micActiveRef = useRef(false);
   const hasObservedMicSignalRef = useRef(false);
   const lastVoicePeakTsRef = useRef(0);
+  const suppressedSpeechCountRef = useRef(0);
+  const micLevelRef = useRef(0);
+  const vuBarRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const scrollStateRef = useRef(createScrollControllerState(0));
+  const isTouchScrollingRef = useRef(false);
+  const touchStartYRef = useRef<number | null>(null);
+  const touchMovedRef = useRef(false);
+  const explicitVoiceScrollRef = useRef(false);
   const speechPulseTimerRef = useRef<number | null>(null);
   const paceSamplesRef = useRef<Array<{ ts: number; cursor: number }>>([]);
   const pinchStartDistRef = useRef<number | null>(null);
@@ -209,6 +229,28 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     const devices = await listAudioInputDevices();
     setAudioDevices(devices);
   }, []);
+
+  // Imperatively update VU meter bars via DOM refs to avoid 60fps React re-renders
+  const updateVuMeterDom = useCallback((level: number) => {
+    micLevelRef.current = level;
+    const bars = vuBarRefs.current;
+    for (let idx = 0; idx < 10; idx++) {
+      const bar = bars[idx];
+      if (!bar) continue;
+      const threshold = (idx + 1) / 10;
+      const lit = level >= threshold * 0.85;
+      const activeColor =
+        idx >= 8 ? '#fb7185' : idx >= 6 ? '#fbbf24' : '#34d399';
+      bar.style.backgroundColor = lit ? activeColor : 'rgba(255, 255, 255, 0.1)';
+    }
+  }, []);
+
+  // Keep VU bar DOM styles synced when footer mounts/unmounts (cleanMode) or mode switches
+  useEffect(() => {
+    if (!cleanMode && mode === 'voice') {
+      updateVuMeterDom(micLevelRef.current);
+    }
+  }, [cleanMode, mode, updateVuMeterDom]);
 
   // Initialize audio monitor & Screen Wake Lock
   useEffect(() => {
@@ -275,11 +317,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
     if (isRunningRef.current && modeRef.current === 'voice') {
       audioMonitorRef.current?.stop();
-      setMicLevel(0);
+      updateVuMeterDom(0);
       isRunningRef.current = false;
       setIsRunning(false);
     }
-  }, [settings.speechEngine, settings.deepgramApiKey, settings.selectedMicId]);
+  }, [settings.speechEngine, settings.deepgramApiKey, settings.selectedMicId, updateVuMeterDom]);
 
   // Keep speech provider language synced
   useEffect(() => {
@@ -319,20 +361,28 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       }
 
       setLiveTranscript(spokenText);
-      const extraLookahead = Math.min(60, consecutiveMissesRef.current * 15);
+      const prevCursor = cursorRef.current;
+      const extraLookahead = computeExtraLookahead(consecutiveMissesRef.current);
       const result = alignSpokenText(
         parsed.speakableTokens,
-        cursorRef.current,
+        prevCursor,
         spokenText,
         settingsRef.current.sensitivity,
         extraLookahead
       );
 
-      if (result.matched) {
+      const hasCursorMoved = result.matched && result.newCursor !== prevCursor;
+      consecutiveMissesRef.current = nextConsecutiveMisses(
+        consecutiveMissesRef.current,
+        prevCursor,
+        result
+      );
+
+      if (hasCursorMoved) {
         cursorRef.current = result.newCursor;
         setCursor(result.newCursor);
-        consecutiveMissesRef.current = 0;
         setIsAligned(true);
+        explicitVoiceScrollRef.current = true;
 
         // Update live speaking pace (rolling 14-second window)
         const now = performance.now();
@@ -371,8 +421,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           setLiveWpm(Math.max(40, Math.min(500, wpm)));
         }
       } else {
-        consecutiveMissesRef.current = Math.min(6, consecutiveMissesRef.current + 1);
-        setIsAligned(false);
+        // Stagnant delta === 0 or miss: keep expanding lookahead instead of deadlocking
+        setIsAligned(result.matched && consecutiveMissesRef.current <= 1);
         if (telemetryOn) {
           recordTelemetry({
             type: 'cursor_update',
@@ -381,7 +431,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             cursor: cursorRef.current,
             scrollTop: scrollRef.current?.scrollTop ?? 0,
             missStreak: consecutiveMissesRef.current,
-            matched: false,
+            matched: result.matched,
             source,
             mode: modeRef.current,
           });
@@ -404,6 +454,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setLiveWpm(null);
     hasObservedMicSignalRef.current = false;
     lastVoicePeakTsRef.current = performance.now();
+    suppressedSpeechCountRef.current = 0;
 
     const useExclusiveAppleSpeech =
       isAppleMobileBrowser() && settingsRef.current.speechEngine === 'browser';
@@ -416,23 +467,40 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           const tResult = isTelemetryEnabled() ? performance.now() : undefined;
           // On iOS/iPadOS where we avoid dual getUserMedia lockups, gently animate VU bars on speech activity
           if (useExclusiveAppleSpeech) {
-            setMicLevel(0.68);
+            updateVuMeterDom(0.68);
             if (speechPulseTimerRef.current !== null) {
               window.clearTimeout(speechPulseTimerRef.current);
             }
-            speechPulseTimerRef.current = window.setTimeout(() => setMicLevel(0.12), 280);
+            speechPulseTimerRef.current = window.setTimeout(
+              () => updateVuMeterDom(0.12),
+              280
+            );
           }
 
-          // Ambient noise gate: ONLY suppress if mic monitor is actively running AND observed real audio
+          // Ambient noise gate: ONLY suppress if explicitly enabled (> 0), mic monitor matches speech input,
+          // and guard against permanently swallowing soft/continuous ASR results.
           const gate = settingsRef.current.micNoiseGate;
+          const isBrowserMicMismatch =
+            settingsRef.current.speechEngine === 'browser' &&
+            settingsRef.current.selectedMicId !== '';
           if (
             !useExclusiveAppleSpeech &&
+            !isBrowserMicMismatch &&
             gate > 0 &&
             micActiveRef.current &&
             hasObservedMicSignalRef.current &&
             performance.now() - lastVoicePeakTsRef.current > 1400
           ) {
-            return;
+            const hasStrongFinal =
+              evt.isFinal && evt.finalTranscript.trim().length >= 2;
+            if (!hasStrongFinal && suppressedSpeechCountRef.current < 2) {
+              suppressedSpeechCountRef.current += 1;
+              return;
+            }
+            // Safeguard: continuous ASR results or finalized speech bypasses prolonged gate lock
+            suppressedSpeechCountRef.current = 0;
+          } else {
+            suppressedSpeechCountRef.current = 0;
           }
           processSpokenText(evt.combinedTranscript, tResult, 'asr');
         }
@@ -445,7 +513,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           setIsRunning(false);
           micActiveRef.current = false;
           audio.stop();
-          setMicLevel(0);
+          updateVuMeterDom(0);
         }
       },
     });
@@ -454,18 +522,19 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     // that conflicts with iOS AVAudioSession on repeated start/stop toggles.
     if (useExclusiveAppleSpeech) {
       micActiveRef.current = false;
-      setMicLevel(0.12);
+      updateVuMeterDom(0.12);
       return;
     }
 
     const ok = await audio.start(
       (level) => {
-        setMicLevel(level);
+        updateVuMeterDom(level);
         if (level > 0.005) {
           hasObservedMicSignalRef.current = true;
         }
         if (level >= settingsRef.current.micNoiseGate) {
           lastVoicePeakTsRef.current = performance.now();
+          suppressedSpeechCountRef.current = 0;
         }
       },
       settingsRef.current.selectedMicId || undefined
@@ -474,21 +543,22 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     if (ok) {
       refreshDevices();
     }
-  }, [processSpokenText, refreshDevices]);
+  }, [processSpokenText, refreshDevices, updateVuMeterDom]);
 
   const stopVoiceTracking = useCallback(() => {
     speechProviderRef.current?.stop();
     audioMonitorRef.current?.stop();
     micActiveRef.current = false;
     hasObservedMicSignalRef.current = false;
-    setMicLevel(0);
+    suppressedSpeechCountRef.current = 0;
+    updateVuMeterDom(0);
     isRunningRef.current = false;
     setIsRunning(false);
     setSpeechStatus('idle');
     setStatusMessage('');
     paceSamplesRef.current = [];
     setLiveWpm(null);
-  }, []);
+  }, [updateVuMeterDom]);
 
   const cancelCountdown = useCallback(() => {
     if (countdownTimerRef.current !== null) {
@@ -593,6 +663,10 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       setCursor(clamped);
       consecutiveMissesRef.current = 0;
       manualScrollUntilRef.current = 0;
+      explicitVoiceScrollRef.current = true;
+      if (scrollRef.current) {
+        syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+      }
       setLiveTranscript('');
       setIsAligned(false);
       setSimInput('');
@@ -614,7 +688,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setElapsedSec(0);
     setLiveTranscript('');
     setIsAligned(false);
+    if (!isRunningRef.current) {
+      explicitVoiceScrollRef.current = false;
+    }
     if (scrollRef.current) {
+      syncVirtualScrollTop(scrollStateRef.current, 0);
       scrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, [cancelCountdown, jumpToToken]);
@@ -833,6 +911,10 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
   const handleWheel = useCallback(() => {
     manualScrollUntilRef.current = performance.now() + 1200;
+    explicitVoiceScrollRef.current = false;
+    if (scrollRef.current) {
+      syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+    }
     if (modeRef.current === 'voice') {
       if (wheelSyncTimerRef.current !== null) {
         window.clearTimeout(wheelSyncTimerRef.current);
@@ -843,11 +925,74 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     }
   }, [syncCursorToViewport]);
 
-  // 60fps smooth scroll engine (handles voice-target damping & auto-scroll)
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 1) {
+      isTouchScrollingRef.current = true;
+      touchMovedRef.current = false;
+      touchStartYRef.current = e.touches[0].clientY;
+      if (scrollRef.current) {
+        syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+      }
+    } else {
+      isTouchScrollingRef.current = false;
+    }
+  }, []);
+
+  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 1) {
+      isTouchScrollingRef.current = true;
+      if (
+        touchStartYRef.current !== null &&
+        Math.abs(e.touches[0].clientY - touchStartYRef.current) > 4
+      ) {
+        touchMovedRef.current = true;
+      }
+      manualScrollUntilRef.current = performance.now() + 1200;
+      explicitVoiceScrollRef.current = false;
+      if (wheelSyncTimerRef.current !== null) {
+        window.clearTimeout(wheelSyncTimerRef.current);
+        wheelSyncTimerRef.current = null;
+      }
+      if (scrollRef.current) {
+        syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+      }
+    }
+  }, []);
+
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length === 0) {
+        const hadMoved = touchMovedRef.current;
+        isTouchScrollingRef.current = false;
+        touchStartYRef.current = null;
+        touchMovedRef.current = false;
+        if (scrollRef.current) {
+          syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+        }
+        if (hadMoved) {
+          manualScrollUntilRef.current = performance.now() + 1200;
+          if (modeRef.current === 'voice') {
+            if (wheelSyncTimerRef.current !== null) {
+              window.clearTimeout(wheelSyncTimerRef.current);
+            }
+            wheelSyncTimerRef.current = window.setTimeout(() => {
+              syncCursorToViewport();
+            }, 320);
+          }
+        }
+      }
+    },
+    [syncCursorToViewport]
+  );
+
+  // 60fps/120fps smooth scroll engine (adaptive stiffness damping + floating-point accumulator)
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
     const scrollTracker = createScrollTelemetryTracker('host');
+    if (scrollRef.current) {
+      syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+    }
 
     const frame = (now: number) => {
       const dt = Math.min(0.08, (now - lastTs) / 1000);
@@ -856,8 +1001,14 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       const container = scrollRef.current;
       if (container) {
         const currentMode = modeRef.current;
+        const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+        const manualOverrideActive =
+          isTouchScrollingRef.current || now <= manualScrollUntilRef.current;
+        const shouldVoiceFollow =
+          (isRunningRef.current || explicitVoiceScrollRef.current) &&
+          !manualOverrideActive;
 
-        if (currentMode === 'voice' && now > manualScrollUntilRef.current) {
+        if (currentMode === 'voice' && shouldVoiceFollow) {
           const tokens = parsed.speakableTokens;
           if (tokens.length > 0) {
             const targetIdx = Math.min(cursorRef.current, tokens.length - 1);
@@ -868,18 +1019,29 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               const guidePx =
                 container.clientHeight * (settingsRef.current.guideLinePosition / 100);
               const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
-              const leadPx = settingsRef.current.scrollLeadLines * linePx;
               const elTop = getRelativeOffsetTop(el, container);
-              const desiredScroll = Math.max(
-                0,
-                elTop - guidePx + el.offsetHeight * 0.5 + leadPx
-              );
+              const desiredScroll = computeDesiredScrollTarget({
+                elementTop: elTop,
+                elementHeight: el.offsetHeight,
+                guideLinePx: guidePx,
+                lineHeightPx: linePx,
+                scrollLeadLines: settingsRef.current.scrollLeadLines,
+              });
 
               const prevScrollTop = container.scrollTop;
-              const diff = desiredScroll - prevScrollTop;
-              if (Math.abs(diff) > 0.6) {
-                const factor = 1 - Math.exp(-8.5 * dt);
-                container.scrollTop += diff * factor;
+              const step = stepVoiceScroll(scrollStateRef.current, {
+                desiredScroll,
+                actualScrollTop: prevScrollTop,
+                maxScrollTop: maxScroll,
+                dt,
+                lineHeightPx: linePx,
+              });
+              if (step.moved) {
+                container.scrollTop = step.nextScrollTop;
+                commitDomScrollTop(scrollStateRef.current, container.scrollTop);
+              }
+              if (step.settled && !isRunningRef.current) {
+                explicitVoiceScrollRef.current = false;
               }
 
               if (isTelemetryEnabled()) {
@@ -888,7 +1050,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                   desiredScroll,
                   prevScrollTop,
                   afterScrollTop: container.scrollTop,
-                  maxScroll: Math.max(0, container.scrollHeight - container.clientHeight),
+                  maxScroll,
                   cursor: cursorRef.current,
                   missStreak: consecutiveMissesRef.current,
                   mode: currentMode,
@@ -902,14 +1064,24 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         } else if (
           currentMode === 'auto' &&
           isRunningRef.current &&
-          now > manualScrollUntilRef.current
+          !manualOverrideActive
         ) {
-          const maxScroll = container.scrollHeight - container.clientHeight;
-          if (container.scrollTop < maxScroll) {
-            container.scrollTop += settingsRef.current.autoScrollSpeed * dt;
-          } else {
+          const step = stepAutoScroll(scrollStateRef.current, {
+            actualScrollTop: container.scrollTop,
+            maxScrollTop: maxScroll,
+            speedPxPerSec: settingsRef.current.autoScrollSpeed,
+            dt,
+          });
+          if (step.moved) {
+            container.scrollTop = step.nextScrollTop;
+            commitDomScrollTop(scrollStateRef.current, container.scrollTop);
+          }
+          if (step.reachedEnd) {
             setIsRunning(false);
           }
+        } else {
+          // Keep virtual accumulator synced while paused, manual mode, or user wheel/touch scrolling
+          syncVirtualScrollTop(scrollStateRef.current, container.scrollTop);
         }
 
         // In auto/manual modes, broadcast scrollRatio (~12 Hz) so secondary iPads stay in lockstep
@@ -918,7 +1090,6 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           currentMode !== 'voice' &&
           now - lastScrollBroadcastTsRef.current >= 80
         ) {
-          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
           const ratio = maxScroll > 0 ? container.scrollTop / maxScroll : 0;
           if (Math.abs(ratio - lastBroadcastRatioRef.current) > 0.002) {
             lastBroadcastRatioRef.current = ratio;
@@ -1506,114 +1677,28 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         <div
           ref={scrollRef}
           onWheel={handleWheel}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
           data-testid="prompter-scroll-container"
           data-cursor={cursor}
           className="prompter-scroll-hide relative h-full w-full touch-pan-y overflow-y-auto"
         >
-          <div
-            className="mx-auto transition-[max-width] duration-200"
-            style={{
-              maxWidth: `${settings.contentWidth}%`,
-              paddingTop: `${settings.guideLinePosition}vh`,
-              paddingBottom: '68vh',
-              paddingLeft: '1.5rem',
-              paddingRight: '1.5rem',
-              transform: mirrorTransform || undefined,
-            }}
-          >
-            <div
-              className={`font-medium tracking-wide ${theme.text}`}
-              style={{
-                fontSize: `${settings.fontSize}px`,
-                lineHeight: settings.lineHeight,
-              }}
-            >
-              {parsed.paragraphs.map((para) => {
-                if (para.segments.length === 0) {
-                  return <div key={para.index} className="h-[0.65em]" />;
-                }
-
-                return (
-                  <p key={para.index} className="mb-[0.6em] break-words">
-                    {para.segments.map((seg) => {
-                      const targetToken = segmentTargetIndex.get(seg.id) ?? 0;
-
-                      if (seg.kind === 'chapter') {
-                        return (
-                          <span
-                            key={seg.id}
-                            onClick={() => jumpToToken(targetToken)}
-                            title="點擊從此段落開頭繼續跟隨"
-                            className="my-2 inline-flex cursor-pointer items-center gap-2 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1 align-middle text-[0.55em] font-bold tracking-normal text-cyan-300 transition hover:bg-cyan-500/25"
-                          >
-                            <Bookmark className="h-[0.95em] w-[0.95em]" />
-                            {seg.text}
-                          </span>
-                        );
-                      }
-
-                      if (seg.kind === 'cue') {
-                        return (
-                          <span
-                            key={seg.id}
-                            onClick={() => jumpToToken(targetToken)}
-                            title="點擊從這裡繼續跟隨"
-                            className="mx-1.5 inline-block cursor-pointer rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 py-0.5 align-middle text-[0.58em] font-semibold leading-snug text-amber-300 transition hover:bg-amber-500/25"
-                          >
-                            {seg.text}
-                          </span>
-                        );
-                      }
-
-                      if (seg.kind === 'space' || seg.kind === 'punct') {
-                        return (
-                          <span
-                            key={seg.id}
-                            onClick={() => jumpToToken(targetToken)}
-                            className="cursor-pointer opacity-85"
-                          >
-                            {seg.text}
-                          </span>
-                        );
-                      }
-
-                      const start = seg.speakableStart ?? 0;
-                      const end = seg.speakableEnd ?? start + 1;
-                      const isRead = end <= cursor;
-                      const isCurrent = start <= cursor && cursor < end;
-                      const isNextFew = start > cursor && start <= cursor + 2;
-
-                      let segClass = 'cursor-pointer rounded-md transition-colors duration-200 hover:bg-white/10';
-                      if (isCurrent) {
-                        segClass += ` px-0.5 ${theme.activeBg}`;
-                      } else if (isRead && settings.dimReadText) {
-                        segClass += ` ${theme.readText}`;
-                      } else if (isNextFew) {
-                        segClass += ' text-white';
-                      }
-
-                      return (
-                        <span
-                          key={seg.id}
-                          ref={(node) => {
-                            if (node) segRefs.current.set(seg.id, node);
-                            else segRefs.current.delete(seg.id);
-                          }}
-                          data-token-index={start}
-                          data-active={isCurrent ? 'true' : 'false'}
-                          onClick={() => jumpToToken(start)}
-                          title="點擊從這裡繼續跟隨"
-                          className={segClass}
-                        >
-                          {seg.text}
-                        </span>
-                      );
-                    })}
-                  </p>
-                );
-              })}
-            </div>
-          </div>
+          <PrompterScriptContent
+            parsed={parsed}
+            segmentTargetIndex={segmentTargetIndex}
+            cursor={cursor}
+            dimReadText={settings.dimReadText}
+            theme={theme}
+            fontSize={settings.fontSize}
+            lineHeight={settings.lineHeight}
+            contentWidth={settings.contentWidth}
+            guideLinePosition={settings.guideLinePosition}
+            mirrorTransform={mirrorTransform}
+            segRefs={segRefs}
+            onJumpToToken={jumpToToken}
+          />
         </div>
       </div>
 
@@ -1649,28 +1734,22 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             </span>
           </div>
 
-          {/* 10-bar VU meter */}
+          {/* 10-bar VU meter (updated imperatively via DOM refs for zero 60fps React re-renders) */}
           {mode === 'voice' && (
             <div className="flex h-4 items-end gap-0.5" title="麥克風收音音量">
-              {Array.from({ length: 10 }).map((_, idx) => {
-                const threshold = (idx + 1) / 10;
-                const lit = micLevel >= threshold * 0.85;
-                const barColor =
-                  idx >= 8
-                    ? 'bg-rose-400'
-                    : idx >= 6
-                    ? 'bg-amber-400'
-                    : 'bg-emerald-400';
-                return (
-                  <div
-                    key={idx}
-                    className={`w-1 rounded-full transition-all duration-75 ${
-                      lit ? barColor : 'bg-white/10'
-                    }`}
-                    style={{ height: `${35 + idx * 6.5}%` }}
-                  />
-                );
-              })}
+              {Array.from({ length: 10 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  ref={(node) => {
+                    vuBarRefs.current[idx] = node;
+                  }}
+                  className="w-1 rounded-full transition-colors duration-75"
+                  style={{
+                    height: `${35 + idx * 6.5}%`,
+                    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                  }}
+                />
+              ))}
             </div>
           )}
 

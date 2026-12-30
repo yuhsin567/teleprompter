@@ -44,7 +44,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs">
-      <div className="flex h-full w-full max-w-sm flex-col border-l border-white/10 bg-[#11151d] text-slate-100 shadow-2xl">
+      <div className="flex h-full w-full max-w-sm flex-col border-l border-white/10 bg-[#11151d] pt-[var(--pwa-safe-top)] pb-[var(--pwa-safe-bottom)] text-slate-100 shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
           <h2 className="text-base font-bold text-white">提詞機設定</h2>

@@ -14,6 +14,13 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { parseScript } from '../engine/tokenizer';
+import {
+  commitDomScrollTop,
+  computeDesiredScrollTarget,
+  createScrollControllerState,
+  stepVoiceScroll,
+  syncVirtualScrollTop,
+} from '../engine/scrollController';
 import { normalizeRoomCode, RemoteClientSession } from '../services/remoteSync';
 import { ScreenWakeLock } from '../services/wakeLock';
 import {
@@ -87,6 +94,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   const segRefs = useRef<Map<string, HTMLSpanElement>>(new Map());
   const syncedRef = useRef<RemoteSyncState | null>(null);
   syncedRef.current = synced;
+  const scrollStateRef = useRef(createScrollControllerState(0));
   const prevMirrorCursorRef = useRef<number | null>(null);
   const mirrorCycleSeqRef = useRef(0);
   const mirrorCycleRef = useRef<{
@@ -154,11 +162,14 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
 
   const parsed = useMemo(() => parseScript(synced?.content ?? ''), [synced?.content]);
 
-  // 60fps damped smooth scroll tracking Host cursor (voice) or scrollRatio (auto/manual)
+  // 60fps/120fps damped smooth scroll tracking Host cursor (voice) or scrollRatio (auto/manual)
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
     const scrollTracker = createScrollTelemetryTracker('mirror');
+    if (scrollRef.current) {
+      syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+    }
 
     const frame = (now: number) => {
       const dt = Math.min(0.08, (now - lastTs) / 1000);
@@ -169,6 +180,8 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
 
       if (container && state) {
         let desiredScroll: number | null = null;
+        const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+        const linePx = state.fontSize * state.lineHeight;
 
         if (state.mode === 'voice' && parsed.speakableTokens.length > 0) {
           const targetIdx = Math.min(state.cursor, parsed.speakableTokens.length - 1);
@@ -176,22 +189,31 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
           const el = segId ? segRefs.current.get(segId) : undefined;
           if (el) {
             const guidePx = container.clientHeight * (state.guideLinePosition / 100);
-            const linePx = state.fontSize * state.lineHeight;
-            const leadPx = state.scrollLeadLines * linePx;
             const elTop = getRelativeOffsetTop(el, container);
-            desiredScroll = Math.max(0, elTop - guidePx + el.offsetHeight * 0.5 + leadPx);
+            desiredScroll = computeDesiredScrollTarget({
+              elementTop: elTop,
+              elementHeight: el.offsetHeight,
+              guideLinePx: guidePx,
+              lineHeightPx: linePx,
+              scrollLeadLines: state.scrollLeadLines,
+            });
           }
         } else {
-          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
           desiredScroll = maxScroll * Math.max(0, Math.min(1, state.scrollRatio));
         }
 
         if (desiredScroll !== null) {
           const prevScrollTop = container.scrollTop;
-          const diff = desiredScroll - prevScrollTop;
-          if (Math.abs(diff) > 0.6) {
-            const factor = 1 - Math.exp(-9.5 * dt);
-            container.scrollTop += diff * factor;
+          const step = stepVoiceScroll(scrollStateRef.current, {
+            desiredScroll,
+            actualScrollTop: prevScrollTop,
+            maxScrollTop: maxScroll,
+            dt,
+            lineHeightPx: linePx,
+          });
+          if (step.moved) {
+            container.scrollTop = step.nextScrollTop;
+            commitDomScrollTop(scrollStateRef.current, container.scrollTop);
           }
 
           if (isTelemetryEnabled()) {
@@ -200,7 +222,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
               desiredScroll,
               prevScrollTop,
               afterScrollTop: container.scrollTop,
-              maxScroll: Math.max(0, container.scrollHeight - container.clientHeight),
+              maxScroll,
               cursor: state.cursor,
               mode: state.mode,
               cycleId: cycle?.id,

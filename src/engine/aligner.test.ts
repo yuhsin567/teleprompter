@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { parseScript } from './tokenizer';
-import { alignSpokenText } from './aligner';
+import {
+  EXTRA_LOOKAHEAD_MAX,
+  EXTRA_LOOKAHEAD_STEP,
+  alignSpokenText,
+  computeExtraLookahead,
+  nextConsecutiveMisses,
+} from './aligner';
 
 const SAMPLE = `[微笑看鏡頭]
 哈囉大家好，歡迎回到今天的科技頻道！
@@ -121,5 +127,115 @@ describe('parseScript & alignSpokenText', () => {
     expect(parsed.chapters[1].targetTokenIndex).toBe(5);
     const joined = parsed.speakableTokens.map((t) => t.normalized).join('');
     expect(joined).toBe('哈囉大家好今天聊聊ai');
+  });
+
+  it('does not reset consecutiveMisses when alignment stays at delta === 0 and expands extraLookahead (step 40, max 180)', () => {
+    expect(EXTRA_LOOKAHEAD_STEP).toBe(40);
+    expect(EXTRA_LOOKAHEAD_MAX).toBe(180);
+    expect(computeExtraLookahead(0)).toBe(0);
+    expect(computeExtraLookahead(1)).toBe(40);
+    expect(computeExtraLookahead(2)).toBe(80);
+    expect(computeExtraLookahead(4)).toBe(160);
+    expect(computeExtraLookahead(5)).toBe(180);
+    expect(computeExtraLookahead(6)).toBe(180);
+
+    // Stagnant match (delta === 0) must NOT reset miss streak
+    let misses = 0;
+    misses = nextConsecutiveMisses(misses, 10, {
+      newCursor: 10,
+      matched: true,
+      matchedTokens: 3,
+      score: 6.0,
+    });
+    expect(misses).toBe(1);
+
+    misses = nextConsecutiveMisses(misses, 10, {
+      newCursor: 10,
+      matched: true,
+      matchedTokens: 2,
+      score: 4.0,
+    });
+    expect(misses).toBe(2);
+
+    // Unmatched attempt also increments
+    misses = nextConsecutiveMisses(misses, 10, {
+      newCursor: 10,
+      matched: false,
+      matchedTokens: 0,
+      score: 0,
+    });
+    expect(misses).toBe(3);
+
+    // Actual cursor movement (delta > 0) resets streak to 0
+    misses = nextConsecutiveMisses(misses, 10, {
+      newCursor: 25,
+      matched: true,
+      matchedTokens: 4,
+      score: 8.0,
+    });
+    expect(misses).toBe(0);
+
+    // Valid rewind (delta < 0) also resets streak to 0
+    misses = nextConsecutiveMisses(2, 25, {
+      newCursor: 20,
+      matched: true,
+      matchedTokens: 4,
+      score: 7.5,
+    });
+    expect(misses).toBe(0);
+  });
+
+  it('escapes long skip-ahead deadlock when stale context causes delta === 0 before expanding window reaches new line', () => {
+    // Build a long script where the speaker skips ~190 tokens ahead
+    // (beyond old 75+60=135 cap, reachable within new 75+180=255 cap)
+    const filler = Array.from(
+      { length: 8 },
+      (_, i) => `這是一段用來測試長距離跳句的填充內容編號第${i + 1}句。`
+    ).join('\n');
+    const longScript = `開頭先和大家打個招呼歡迎來到今天的節目。\n${filler}\n最後總結關鍵收穫感謝收看我們下次再見。`;
+    const parsed = parseScript(longScript);
+
+    let cursor = 10; // Right after "開頭先和大家打個招呼"
+    let misses = 0;
+
+    // Step 1: Stale finalContext still matches right at cursor (delta === 0)
+    const rStale = alignSpokenText(
+      parsed.speakableTokens,
+      cursor,
+      '先和大家打個招呼',
+      'balanced',
+      computeExtraLookahead(misses)
+    );
+    expect(rStale.matched).toBe(true);
+    expect(rStale.newCursor).toBe(cursor);
+    misses = nextConsecutiveMisses(misses, cursor, rStale);
+    expect(misses).toBe(1);
+
+    // Verify target is genuinely outside old max window (75 + 60 = 135)
+    expect(parsed.speakableTokens.length - cursor).toBeGreaterThan(150);
+    expect(parsed.speakableTokens.length - cursor).toBeLessThan(255);
+
+    // Step 2: Speaker jumped ahead to the final sentence; expanding window recovers cleanly
+    let recovered = false;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const extra = computeExtraLookahead(misses);
+      const r = alignSpokenText(
+        parsed.speakableTokens,
+        cursor,
+        '最後總結關鍵收穫感謝收看我們下次再見',
+        'balanced',
+        extra
+      );
+      misses = nextConsecutiveMisses(misses, cursor, r);
+      if (r.matched && r.newCursor !== cursor) {
+        cursor = r.newCursor;
+        recovered = true;
+        break;
+      }
+    }
+
+    expect(recovered).toBe(true);
+    expect(misses).toBe(0);
+    expect(cursor).toBe(parsed.speakableTokens.length);
   });
 });

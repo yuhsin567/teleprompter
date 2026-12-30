@@ -12,6 +12,49 @@ export interface AlignmentResult {
   score: number;
 }
 
+/**
+ * Reserved extension options for Milestone 2 dual-track (interim/final) alignment
+ * and CJK/Latin/numeric token weighting.
+ */
+export interface AlignmentOptions {
+  interimText?: string;
+  finalText?: string;
+  weights?: {
+    cjkExact?: number;
+    latinExact?: number;
+    numericExact?: number;
+  };
+}
+
+export const EXTRA_LOOKAHEAD_STEP = 40;
+export const EXTRA_LOOKAHEAD_MAX = 180;
+export const MAX_CONSECUTIVE_MISSES = 6;
+
+/**
+ * Compute expanded forward search lookahead from consecutive miss/stagnation streak.
+ */
+export function computeExtraLookahead(consecutiveMisses: number): number {
+  if (consecutiveMisses <= 0) return 0;
+  return Math.min(EXTRA_LOOKAHEAD_MAX, consecutiveMisses * EXTRA_LOOKAHEAD_STEP);
+}
+
+/**
+ * Update consecutive miss/stagnation streak after an alignment attempt.
+ * Only resets to 0 when the cursor actually moves (delta !== 0).
+ * A match pinned to the exact same cursor (delta === 0) increments the streak
+ * so extraLookahead can keep expanding instead of deadlocking on stale context.
+ */
+export function nextConsecutiveMisses(
+  currentMisses: number,
+  prevCursor: number,
+  result: AlignmentResult
+): number {
+  if (result.matched && result.newCursor !== prevCursor) {
+    return 0;
+  }
+  return Math.min(MAX_CONSECUTIVE_MISSES, Math.max(0, currentMisses) + 1);
+}
+
 interface SensitivityConfig {
   lookbehind: number;
   lookahead: number;
@@ -139,7 +182,8 @@ export function alignSpokenText(
   currentCursor: number,
   spokenText: string,
   sensitivity: AlignmentSensitivity = 'balanced',
-  extraLookahead = 0
+  extraLookahead = 0,
+  _options?: AlignmentOptions
 ): AlignmentResult {
   const noMatch: AlignmentResult = {
     newCursor: currentCursor,
