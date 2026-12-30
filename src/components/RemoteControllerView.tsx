@@ -68,7 +68,10 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
   const [sentNotice, setSentNotice] = useState(false);
 
   const clientRef = useRef<RemoteClientSession | null>(null);
+  const scriptScrollRef = useRef<HTMLDivElement | null>(null);
   const activeSegRef = useRef<HTMLSpanElement | null>(null);
+  const lastPreviewScrollTsRef = useRef(0);
+  const previewScrollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!roomCode) {
@@ -77,15 +80,19 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
       return;
     }
 
-    const client = new RemoteClientSession(roomCode, {
-      onStatusChange: (nextStatus, msg) => {
-        setStatus(nextStatus);
-        setStatusMessage(msg ?? '');
+    const client = new RemoteClientSession(
+      roomCode,
+      {
+        onStatusChange: (nextStatus, msg) => {
+          setStatus(nextStatus);
+          setStatusMessage(msg ?? '');
+        },
+        onState: (state) => {
+          setRemoteState(state);
+        },
       },
-      onState: (state) => {
-        setRemoteState(state);
-      },
-    });
+      { role: 'remote' }
+    );
     clientRef.current = client;
 
     return () => {
@@ -107,14 +114,57 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
     [remoteState?.content]
   );
 
-  // Auto-keep current spoken word visible inside phone script preview
+  // Keep current spoken word visible inside phone script preview with band-deadzone
+  // & 220ms throttling so rapid cursor ticks never thrash smooth-scroll animations.
   useEffect(() => {
-    if (activeTab === 'script' && activeSegRef.current) {
-      activeSegRef.current.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
-      });
+    if (activeTab !== 'script') return;
+
+    const alignPreview = () => {
+      const container = scriptScrollRef.current;
+      const el = activeSegRef.current;
+      if (!container || !el) return;
+
+      const cRect = container.getBoundingClientRect();
+      const eRect = el.getBoundingClientRect();
+      const relTop = eRect.top - cRect.top;
+      const relBottom = eRect.bottom - cRect.top;
+      const bandTop = cRect.height * 0.28;
+      const bandBottom = cRect.height * 0.68;
+
+      if (relTop >= bandTop && relBottom <= bandBottom) {
+        return;
+      }
+
+      const targetTop = Math.max(
+        0,
+        container.scrollTop + relTop - cRect.height * 0.42
+      );
+      lastPreviewScrollTsRef.current = performance.now();
+      container.scrollTo({ top: targetTop, behavior: 'smooth' });
+    };
+
+    const now = performance.now();
+    const elapsed = now - lastPreviewScrollTsRef.current;
+    if (previewScrollTimerRef.current !== null) {
+      window.clearTimeout(previewScrollTimerRef.current);
+      previewScrollTimerRef.current = null;
     }
+
+    if (elapsed >= 220) {
+      alignPreview();
+    } else {
+      previewScrollTimerRef.current = window.setTimeout(() => {
+        previewScrollTimerRef.current = null;
+        alignPreview();
+      }, 220 - elapsed);
+    }
+
+    return () => {
+      if (previewScrollTimerRef.current !== null) {
+        window.clearTimeout(previewScrollTimerRef.current);
+        previewScrollTimerRef.current = null;
+      }
+    };
   }, [remoteState?.cursor, activeTab]);
 
   const send = (cmd: RemoteCommand) => {
@@ -344,7 +394,7 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
           </div>
 
           {/* Tab Body */}
-          <div className="flex-1 overflow-y-auto px-4 py-3">
+          <div ref={scriptScrollRef} className="flex-1 overflow-y-auto px-4 py-3">
             {activeTab === 'script' && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between text-xs text-slate-400">

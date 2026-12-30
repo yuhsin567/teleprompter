@@ -124,45 +124,49 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
       return;
     }
 
-    const client = new RemoteClientSession(roomCode, {
-      onStatusChange: (nextStatus, msg) => {
-        setStatus(nextStatus);
-        setStatusMessage(msg ?? '');
-      },
-      onState: (state) => {
-        if (
-          state.mode !== 'voice' ||
-          (lastMirrorScrollCursorRef.current !== null &&
-            state.cursor < lastMirrorScrollCursorRef.current)
-        ) {
-          resetMonotonicFloor(scrollStateRef.current, 0);
-          allowBackwardScrollRef.current = true;
-        }
-        lastMirrorScrollCursorRef.current = state.cursor;
+    const client = new RemoteClientSession(
+      roomCode,
+      {
+        onStatusChange: (nextStatus, msg) => {
+          setStatus(nextStatus);
+          setStatusMessage(msg ?? '');
+        },
+        onState: (state) => {
+          if (
+            state.mode !== 'voice' ||
+            (lastMirrorScrollCursorRef.current !== null &&
+              state.cursor < lastMirrorScrollCursorRef.current)
+          ) {
+            resetMonotonicFloor(scrollStateRef.current, 0);
+            allowBackwardScrollRef.current = true;
+          }
+          lastMirrorScrollCursorRef.current = state.cursor;
 
-        if (isTelemetryEnabled() && state.cursor !== prevMirrorCursorRef.current) {
-          prevMirrorCursorRef.current = state.cursor;
-          const tCursor = performance.now();
-          const cycleId = ++mirrorCycleSeqRef.current;
-          mirrorCycleRef.current = {
-            id: cycleId,
-            t_cursor: tCursor,
-            cursor: state.cursor,
-          };
-          recordTelemetry({
-            type: 'cursor_update',
-            role: 'mirror',
-            ts: tCursor,
-            t_cursor: tCursor,
-            cursor: state.cursor,
-            scrollTop: scrollRef.current?.scrollTop ?? 0,
-            source: 'remote',
-            mode: state.mode,
-          });
-        }
-        setSynced(state);
+          if (isTelemetryEnabled() && state.cursor !== prevMirrorCursorRef.current) {
+            prevMirrorCursorRef.current = state.cursor;
+            const tCursor = performance.now();
+            const cycleId = ++mirrorCycleSeqRef.current;
+            mirrorCycleRef.current = {
+              id: cycleId,
+              t_cursor: tCursor,
+              cursor: state.cursor,
+            };
+            recordTelemetry({
+              type: 'cursor_update',
+              role: 'mirror',
+              ts: tCursor,
+              t_cursor: tCursor,
+              cursor: state.cursor,
+              scrollTop: scrollRef.current?.scrollTop ?? 0,
+              source: 'remote',
+              mode: state.mode,
+            });
+          }
+          setSynced(state);
+        },
       },
-    });
+      { role: 'mirror' }
+    );
     clientRef.current = client;
 
     return () => {

@@ -1,0 +1,418 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RemoteMessage, RemoteSyncState } from '../types/remote';
+import {
+  clearTelemetry,
+  getTelemetryEvents,
+  measurePayloadBytes,
+} from '../utils/telemetry';
+
+const { FakePeer, mockPeerRegistry } = vi.hoisted(() => {
+  type Handler = (...args: unknown[]) => void;
+
+  class FakeEmitter {
+    private handlers = new Map<string, Set<Handler>>();
+
+    on(event: string, fn: Handler): this {
+      let set = this.handlers.get(event);
+      if (!set) {
+        set = new Set();
+        this.handlers.set(event, set);
+      }
+      set.add(fn);
+      return this;
+    }
+
+    emit(event: string, ...args: unknown[]): void {
+      const set = this.handlers.get(event);
+      if (!set) return;
+      for (const fn of [...set]) {
+        fn(...args);
+      }
+    }
+  }
+
+  class FakeDataConnection extends FakeEmitter {
+    open = false;
+    sent: RemoteMessage[] = [];
+    partner: FakeDataConnection | null = null;
+    closed = false;
+
+    send(data: RemoteMessage): void {
+      if (!this.open) return;
+      // Deep-clone via JSON round-trip to faithfully mimic WebRTC serialization
+      const serialized = JSON.parse(JSON.stringify(data)) as RemoteMessage;
+      this.sent.push(serialized);
+      this.partner?.emit('data', serialized);
+    }
+
+    close(): void {
+      if (this.closed) return;
+      this.closed = true;
+      this.open = false;
+      this.emit('close');
+      if (this.partner && !this.partner.closed) {
+        this.partner.closed = true;
+        this.partner.open = false;
+        this.partner.emit('close');
+      }
+    }
+  }
+
+  const registry = new Map<string, FakePeer>();
+
+  class FakePeer extends FakeEmitter {
+    readonly id: string;
+    destroyed = false;
+
+    constructor(idOrOpts?: string | object) {
+      super();
+      this.id =
+        typeof idOrOpts === 'string'
+          ? idOrOpts
+          : `client-${Math.random().toString(36).slice(2, 8)}`;
+      registry.set(this.id, this);
+      queueMicrotask(() => {
+        if (!this.destroyed) {
+          this.emit('open', this.id);
+        }
+      });
+    }
+
+    connect(targetPeerId: string): FakeDataConnection {
+      const clientConn = new FakeDataConnection();
+      const hostConn = new FakeDataConnection();
+      clientConn.partner = hostConn;
+      hostConn.partner = clientConn;
+
+      const targetHost = registry.get(targetPeerId);
+      queueMicrotask(() => {
+        if (this.destroyed || !targetHost || targetHost.destroyed) return;
+        targetHost.emit('connection', hostConn);
+        hostConn.open = true;
+        clientConn.open = true;
+        hostConn.emit('open');
+        clientConn.emit('open');
+      });
+
+      return clientConn;
+    }
+
+    reconnect(): void {}
+
+    destroy(): void {
+      this.destroyed = true;
+      registry.delete(this.id);
+    }
+  }
+
+  return { FakePeer, mockPeerRegistry: registry };
+});
+
+vi.mock('peerjs', () => ({
+  default: FakePeer,
+}));
+
+import {
+  RemoteClientSession,
+  RemoteHostSession,
+  TRANSCRIPT_THROTTLE_MS,
+  buildCursorTickMessage,
+  roomCodeToPeerId,
+} from './remoteSync';
+
+function makeLongScriptState(overrides: Partial<RemoteSyncState> = {}): RemoteSyncState {
+  // > 2,000 Traditional Chinese characters (~7,400+ UTF-8 bytes in full JSON state)
+  const paragraph =
+    '今天我們來深度實測多機同步提詞系統在長講稿情境下的延遲與封包體積表現，確保每一台副螢幕都能即時流暢對齊講者的每一句話。';
+  const longContent = Array.from({ length: 42 }, (_, idx) => `第${idx + 1}段：${paragraph}`).join(
+    '\n'
+  );
+  return {
+    title: 'S10 超長講稿多機實測',
+    content: longContent,
+    cursor: 0,
+    speakableCount: 2400,
+    mode: 'voice',
+    isRunning: true,
+    speechStatus: 'listening',
+    fontSize: 52,
+    lineHeight: 1.6,
+    autoScrollSpeed: 65,
+    mirrorHorizontal: false,
+    mirrorVertical: false,
+    contentWidth: 78,
+    guideLinePosition: 34,
+    theme: 'obsidian',
+    showReadingGuide: true,
+    dimReadText: true,
+    scrollLeadLines: 0.8,
+    scrollRatio: 0,
+    elapsedSec: 0,
+    liveTranscript: '',
+    isAligned: true,
+    ...overrides,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe('remoteSync lightweight protocol v2 & v8 backward compatibility', () => {
+  beforeEach(() => {
+    mockPeerRegistry.clear();
+    clearTelemetry();
+    vi.stubGlobal('window', {
+      setTimeout: (...args: Parameters<typeof setTimeout>) => globalThis.setTimeout(...args),
+      clearTimeout: (...args: Parameters<typeof clearTimeout>) => globalThis.clearTimeout(...args),
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps cursor-tick serialized UTF-8 payload strictly < 120 bytes even in worst-case values', () => {
+    const typical = buildCursorTickMessage({
+      cursor: 1245,
+      ratio: 0.5123456789,
+      sec: 420,
+      aligned: true,
+      running: true,
+      mode: 'voice',
+    });
+    expect(typical.ratio).toBe(0.5123);
+    expect(measurePayloadBytes(typical)).toBeLessThan(120);
+
+    const worstCase = buildCursorTickMessage({
+      cursor: 99999,
+      ratio: 0.99999999,
+      sec: 99999,
+      aligned: false,
+      running: false,
+      mode: 'manual',
+    });
+    expect(measurePayloadBytes(worstCase)).toBeLessThan(120);
+  });
+
+  it('negotiates v2 delta protocol with new clients, sends <120B cursor-ticks, merges state, and logs accurate telemetry bytes', async () => {
+    const longState = makeLongScriptState();
+    expect(longState.content.length).toBeGreaterThan(2000);
+    expect(measurePayloadBytes({ kind: 'state', payload: longState })).toBeGreaterThan(7000);
+
+    const receivedStates: RemoteSyncState[] = [];
+    const receivedCommands: unknown[] = [];
+    let currentState = longState;
+
+    const host = new RemoteHostSession(
+      {
+        onStatusChange: () => {},
+        onCommand: (cmd) => receivedCommands.push(cmd),
+        getLatestState: () => currentState,
+      },
+      'ABC123'
+    );
+    await flushMicrotasks();
+
+    const client = new RemoteClientSession(
+      'ABC123',
+      {
+        onStatusChange: () => {},
+        onState: (state) => receivedStates.push(state),
+      },
+      { role: 'mirror' }
+    );
+    await flushMicrotasks();
+
+    // Initial full snapshot delivered on connect
+    expect(receivedStates).toHaveLength(1);
+    expect(receivedStates[0].content).toBe(longState.content);
+
+    clearTelemetry();
+
+    // Broadcast lightweight cursor tick during voice reading
+    currentState = {
+      ...currentState,
+      cursor: 188,
+      scrollRatio: 0.3456,
+      elapsedSec: 62,
+      isAligned: true,
+    };
+    host.broadcastCursorTick({
+      cursor: 188,
+      ratio: 0.3456123,
+      sec: 62,
+      aligned: true,
+      running: true,
+      mode: 'voice',
+    });
+
+    expect(receivedStates).toHaveLength(2);
+    const merged = receivedStates[1];
+    expect(merged.cursor).toBe(188);
+    expect(merged.scrollRatio).toBe(0.3456);
+    expect(merged.elapsedSec).toBe(62);
+    expect(merged.isAligned).toBe(true);
+    // Script content preserved without re-sending >7KB payload
+    expect(merged.content).toBe(longState.content);
+
+    const telemetry = getTelemetryEvents().filter((e) => e.type === 'peer_broadcast');
+    expect(telemetry).toHaveLength(1);
+    const expectedTickBytes = measurePayloadBytes(
+      buildCursorTickMessage({
+        cursor: 188,
+        ratio: 0.3456123,
+        sec: 62,
+        aligned: true,
+        running: true,
+        mode: 'voice',
+      })
+    );
+    expect(telemetry[0].peerPayloadBytes).toBe(expectedTickBytes);
+    expect(telemetry[0].peerPayloadBytes!).toBeLessThan(120);
+    expect(telemetry[0].peerCount).toBe(1);
+
+    // Client commands still reach Host cleanly
+    expect(client.sendCommand({ type: 'jump-token', tokenIndex: 42 })).toBe(true);
+    expect(receivedCommands).toEqual([{ type: 'jump-token', tokenIndex: 42 }]);
+
+    client.destroy();
+    host.destroy();
+  });
+
+  it('auto-downgrades legacy v8 peers (no hello) to full kind:state while simultaneously sending <120B deltas to v2 peers', async () => {
+    const longState = makeLongScriptState();
+    let currentState = longState;
+    const hostCommands: unknown[] = [];
+
+    const host = new RemoteHostSession(
+      {
+        onStatusChange: () => {},
+        onCommand: (cmd) => hostCommands.push(cmd),
+        getLatestState: () => currentState,
+      },
+      'ROOM88'
+    );
+    await flushMicrotasks();
+
+    // Connect a modern v2 Mirror client
+    const v2States: RemoteSyncState[] = [];
+    const v2Client = new RemoteClientSession(
+      'ROOM88',
+      {
+        onStatusChange: () => {},
+        onState: (s) => v2States.push(s),
+      },
+      { role: 'mirror' }
+    );
+    await flushMicrotasks();
+
+    // Connect a legacy v8 peer directly (never sends `hello`, only `request-state` like old cached PWA)
+    const legacyPeer = new FakePeer('legacy-v8-ipad');
+    await flushMicrotasks();
+    const legacyConn = legacyPeer.connect(roomCodeToPeerId('ROOM88'));
+    const legacyReceived: RemoteMessage[] = [];
+    legacyConn.on('data', (raw) => {
+      legacyReceived.push(raw as RemoteMessage);
+    });
+    await flushMicrotasks();
+
+    // Legacy v8 client sends its initial request-state
+    legacyConn.send({ kind: 'command', payload: { type: 'request-state' } });
+    // Clear initial handshake messages
+    legacyReceived.length = 0;
+    clearTelemetry();
+
+    // Now advance voice cursor once
+    currentState = { ...currentState, cursor: 512, scrollRatio: 0.25, elapsedSec: 45 };
+    host.broadcastCursorTick({
+      cursor: 512,
+      ratio: 0.25,
+      sec: 45,
+      aligned: true,
+      running: true,
+      mode: 'voice',
+    });
+
+    // Legacy v8 peer MUST receive full `kind: 'state'` with updated cursor
+    expect(legacyReceived).toHaveLength(1);
+    expect(legacyReceived[0].kind).toBe('state');
+    if (legacyReceived[0].kind === 'state') {
+      expect(legacyReceived[0].payload.cursor).toBe(512);
+      expect(legacyReceived[0].payload.content).toBe(longState.content);
+    }
+
+    // Modern v2 peer received updated cursor via lightweight delta
+    expect(v2States[v2States.length - 1].cursor).toBe(512);
+
+    // Telemetry records BOTH the <120B v2 delta broadcast AND the legacy v8 full state broadcast accurately
+    const broadcastEvents = getTelemetryEvents().filter((e) => e.type === 'peer_broadcast');
+    expect(broadcastEvents).toHaveLength(2);
+    const bytes = broadcastEvents.map((e) => e.peerPayloadBytes!).sort((a, b) => a - b);
+    expect(bytes[0]).toBeLessThan(120);
+    expect(bytes[1]).toBeGreaterThan(7000);
+
+    // Legacy v8 commands remain 100% functional
+    legacyConn.send({ kind: 'command', payload: { type: 'toggle-play' } });
+    expect(hostCommands).toEqual([{ type: 'toggle-play' }]);
+
+    legacyPeer.destroy();
+    v2Client.destroy();
+    host.destroy();
+  });
+
+  it('throttles liveTranscript ticks at 250ms without sending full script content', async () => {
+    vi.useFakeTimers();
+    const longState = makeLongScriptState();
+    const receivedStates: RemoteSyncState[] = [];
+
+    const host = new RemoteHostSession(
+      {
+        onStatusChange: () => {},
+        onCommand: () => {},
+        getLatestState: () => longState,
+      },
+      'THRT25'
+    );
+    await flushMicrotasks();
+
+    const client = new RemoteClientSession(
+      'THRT25',
+      {
+        onStatusChange: () => {},
+        onState: (s) => receivedStates.push(s),
+      },
+      { role: 'remote' }
+    );
+    await flushMicrotasks();
+    clearTelemetry();
+
+    // Rapid burst of 4 transcript updates within 50ms
+    host.broadcastTranscriptTick('哈囉', 'listening');
+    vi.advanceTimersByTime(30);
+    host.broadcastTranscriptTick('哈囉大家', 'listening');
+    vi.advanceTimersByTime(30);
+    host.broadcastTranscriptTick('哈囉大家好歡迎回到現場', 'listening');
+
+    // Only leading update sent immediately
+    const beforeFlush = getTelemetryEvents().filter((e) => e.type === 'peer_broadcast');
+    expect(beforeFlush).toHaveLength(1);
+    expect(beforeFlush[0].peerPayloadBytes!).toBeLessThan(200);
+
+    // After 250ms throttle window, trailing latest transcript flushes cleanly
+    vi.advanceTimersByTime(TRANSCRIPT_THROTTLE_MS);
+    const afterFlush = getTelemetryEvents().filter((e) => e.type === 'peer_broadcast');
+    expect(afterFlush).toHaveLength(2);
+    expect(afterFlush[1].peerPayloadBytes!).toBeLessThan(250);
+    expect(receivedStates[receivedStates.length - 1].liveTranscript).toBe(
+      '哈囉大家好歡迎回到現場'
+    );
+    expect(receivedStates[receivedStates.length - 1].content).toBe(longState.content);
+
+    client.destroy();
+    host.destroy();
+  });
+});

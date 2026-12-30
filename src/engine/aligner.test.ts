@@ -489,4 +489,115 @@ describe('parseScript & alignSpokenText', () => {
     expect(rUnique.matched).toBe(true);
     expect(rUnique.newCursor).toBe(parsed.speakableTokens.length);
   });
+
+  it('passes end-to-end streaming dual-track regression across S01-S09 core scenarios', () => {
+    const filler = Array.from(
+      { length: 14 },
+      (_, i) => `這段是跨段跳讀測試的背景補充內容編號第${i + 1}段文字。`
+    ).join('\n');
+    const fullScript = `## 第一章 開場
+[微笑看鏡頭]
+哈囉大家好，歡迎回到今天的科技頻道！
+我們只要 15 分鐘就能把效率提升 30%，整合 AI 與 WebRTC Workflow 提詞機。
+【停頓 1 秒】
+像我現在錄影用的這套提詞機，它會即時聆聽我的聲音。
+${filler}
+## 第二章 壓軸結尾
+壓軸總結全面升級流暢度感謝各位收看下次見。`;
+
+    const parsed = parseScript(fullScript);
+    const dual = createDualTrackTranscriptState();
+    let cursor = 0;
+    let misses = 0;
+
+    const feedStream = (evt: {
+      finalTranscript: string;
+      interimTranscript: string;
+      isFinal: boolean;
+    }) => {
+      const combined = `${evt.finalTranscript} ${evt.interimTranscript}`.trim();
+      const extra = computeExtraLookahead(misses);
+      const res = alignDualTrackTranscript(
+        parsed.speakableTokens,
+        cursor,
+        {
+          finalTranscript: evt.finalTranscript,
+          interimTranscript: evt.interimTranscript,
+          combinedTranscript: combined,
+          isFinal: evt.isFinal,
+        },
+        'balanced',
+        extra,
+        dual,
+        { consecutiveMisses: misses }
+      );
+      misses = nextConsecutiveMisses(misses, cursor, res);
+      if (res.matched && res.newCursor !== cursor) {
+        cursor = res.newCursor;
+      }
+      return res;
+    };
+
+    // S01 + S03: Incremental CJK streaming past chapter heading and stage cue
+    feedStream({ finalTranscript: '', interimTranscript: '哈囉大家', isFinal: false });
+    expect(cursor).toBe(4);
+    feedStream({
+      finalTranscript: '哈囉大家好歡迎回到今天的科技頻道',
+      interimTranscript: '',
+      isFinal: true,
+    });
+    expect(cursor).toBe(16);
+
+    // S05 + S04: Natural Chinese numbers (15, 30%) + English acronyms & long words
+    feedStream({
+      finalTranscript: '',
+      interimTranscript: '我們只要十五分鐘就能把效率提升百分之三十整合AI與WebRTC',
+      isFinal: false,
+    });
+    const webrtcIdx = parsed.speakableTokens.findIndex((t) => t.normalized === 'webrtc');
+    expect(cursor).toBeGreaterThanOrEqual(webrtcIdx + 1);
+
+    // S02: Homophones (題辭機 -> 提詞機, 及時 -> 即時) across 【停頓 1 秒】 cue
+    feedStream({
+      finalTranscript: 'Workflow題辭機像我現在錄影用的這套題辭機它會及時聆聽我的聲音',
+      interimTranscript: '',
+      isFinal: true,
+    });
+    const voiceIdx = parsed.speakableTokens.findIndex((t) => t.normalized === '音');
+    expect(cursor).toBe(voiceIdx + 1);
+
+    // S06: Confirmed short rewind (speaker repeats previous phrase within lookbehind window)
+    const beforeRewind = cursor;
+    feedStream({
+      finalTranscript: '即時聆聽我的',
+      interimTranscript: '',
+      isFinal: true,
+    });
+    expect(cursor).toBeLessThan(beforeRewind);
+
+    // S09: Consecutive off-script ad-libs -> strictly 0 false jumps
+    const frozenCursor = cursor;
+    for (const adLib of [
+      '剛剛外面的施工聲音有點大請見諒',
+      '對了今天下午天氣轉涼記得帶外套',
+      '好我們先喝口水再回到剛剛的主題',
+    ]) {
+      feedStream({ finalTranscript: '', interimTranscript: adLib, isFinal: false });
+      expect(cursor).toBe(frozenCursor);
+    }
+
+    // S08b: Ultra-long skip-ahead (>= 270 tokens) to final chapter via Global Anchor Rescue
+    const finaleStart = parsed.speakableTokens.findIndex((t) => t.normalized === '壓');
+    expect(finaleStart - cursor).toBeGreaterThanOrEqual(270);
+
+    for (let attempt = 0; attempt < 4 && cursor < finaleStart; attempt++) {
+      feedStream({
+        finalTranscript: '壓軸總結全面升級流暢度感謝各位收看下次見',
+        interimTranscript: '',
+        isFinal: true,
+      });
+    }
+    expect(cursor).toBe(parsed.speakableTokens.length);
+    expect(misses).toBe(0);
+  });
 });

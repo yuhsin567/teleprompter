@@ -5,8 +5,11 @@ import {
   computeAdaptiveStiffness,
   computeDesiredScrollFromCache,
   computeDesiredScrollTarget,
+  createProgrammaticScrollGuardState,
   createScrollControllerState,
+  markProgrammaticScroll,
   resetMonotonicFloor,
+  shouldIgnoreProgrammaticScrollEvent,
   stepAutoScroll,
   stepVoiceScroll,
   syncVirtualScrollTop,
@@ -350,5 +353,67 @@ describe('scrollController', () => {
     const events = getTelemetryEvents();
     expect(events.map((e) => e.type)).toEqual(['scroll_start', 'scroll_settled']);
     expect(events[1].t_scroll_settled! - events[0].t_scroll_start!).toBeLessThanOrEqual(220);
+  });
+
+  it('prevents jumpToToken async scroll race by marking programmatic scroll anchor & clearing manual pending state', () => {
+    const guard = createProgrammaticScrollGuardState(120);
+    // Simulate prior wheel/touch scroll leaving manualScrollPending true at scrollTop 420
+    guard.manualScrollPending = true;
+    guard.isTouchScrolling = false;
+    guard.lastProgrammaticScrollTop = 120;
+    guard.programmaticScrollTs = 1000;
+
+    // User clicks jumpToToken at t = 1500 while container.scrollTop is 420
+    markProgrammaticScroll(guard, 420, 1500);
+    expect(guard.manualScrollPending).toBe(false);
+    expect(guard.lastProgrammaticScrollTop).toBe(420);
+    expect(guard.programmaticScrollTs).toBe(1500);
+
+    // 1-tick delayed async browser scroll event arrives at t = 1516 with scrollTop = 421 -> MUST be ignored
+    expect(shouldIgnoreProgrammaticScrollEvent(guard, 421, 1516)).toBe(true);
+
+    // Genuine external scrollbar drag far away (> 2px) or outside 80ms window is NOT ignored
+    expect(shouldIgnoreProgrammaticScrollEvent(guard, 460, 1516)).toBe(false);
+    expect(shouldIgnoreProgrammaticScrollEvent(guard, 420, 1600)).toBe(false);
+  });
+
+  it('aligns running handleReset directly to desiredScroll(0) in one step with zero transition jump', () => {
+    const cache = buildLineLayoutCacheFromMeasurements(
+      Array.from({ length: 12 }, (_, i) => ({
+        tokenIndex: i,
+        top: 260 + Math.floor(i / 6) * LINE_HEIGHT,
+        height: 60,
+      })),
+      12,
+      LINE_HEIGHT
+    );
+
+    const desiredZero = computeDesiredScrollFromCache({
+      cache,
+      cursor: 0,
+      guideLinePx: 200,
+      lineHeightPx: LINE_HEIGHT,
+      scrollLeadLines: 0.5,
+      maxScrollTop: 1000,
+    })!;
+    expect(desiredZero).toBeGreaterThan(0);
+
+    const state = createScrollControllerState(500);
+    resetMonotonicFloor(state, desiredZero);
+    syncVirtualScrollTop(state, desiredZero);
+    commitDomScrollTop(state, desiredZero);
+
+    // Very next rAF frame at cursor 0 must already be settled (no 1-frame jump from 0 -> desiredZero)
+    const nextFrame = stepVoiceScroll(state, {
+      desiredScroll: desiredZero,
+      actualScrollTop: desiredZero,
+      maxScrollTop: 1000,
+      dt: 1 / 60,
+      lineHeightPx: LINE_HEIGHT,
+      monotonicGuard: { enabled: true },
+    });
+    expect(nextFrame.moved).toBe(false);
+    expect(nextFrame.settled).toBe(true);
+    expect(nextFrame.nextScrollTop).toBe(desiredZero);
   });
 });

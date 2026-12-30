@@ -76,6 +76,63 @@ export interface ScrollControllerState {
   initialized: boolean;
 }
 
+/**
+ * Guard state used by PrompterView to distinguish programmatic scrollTop writes
+ * (rAF loop, jumpToToken, handleReset) from user-initiated scrollbar/wheel/touch scrolls.
+ */
+export interface ProgrammaticScrollGuardState {
+  programmaticScrollTs: number;
+  lastProgrammaticScrollTop: number;
+  manualScrollPending: boolean;
+  isTouchScrolling: boolean;
+}
+
+export function createProgrammaticScrollGuardState(
+  initialScrollTop = 0
+): ProgrammaticScrollGuardState {
+  return {
+    programmaticScrollTs: 0,
+    lastProgrammaticScrollTop: Math.max(0, initialScrollTop),
+    manualScrollPending: false,
+    isTouchScrolling: false,
+  };
+}
+
+/**
+ * Synchronously record a programmatic scroll anchor (e.g. jumpToToken / handleReset)
+ * and clear pending manual scroll flags so a 1-tick delayed async `scroll` event
+ * cannot falsely trigger manual cursor re-anchoring 300ms later.
+ */
+export function markProgrammaticScroll(
+  guard: ProgrammaticScrollGuardState,
+  scrollTop: number,
+  now: number
+): void {
+  guard.manualScrollPending = false;
+  guard.isTouchScrolling = false;
+  guard.lastProgrammaticScrollTop = Math.max(0, scrollTop);
+  guard.programmaticScrollTs = now;
+}
+
+/**
+ * Return true when a container `scroll` event matches a recent programmatic scroll write
+ * and should be ignored rather than treated as external user scrolling.
+ */
+export function shouldIgnoreProgrammaticScrollEvent(
+  guard: Readonly<ProgrammaticScrollGuardState>,
+  currentScrollTop: number,
+  now: number,
+  windowMs = 80,
+  tolerancePx = 2
+): boolean {
+  return (
+    !guard.isTouchScrolling &&
+    !guard.manualScrollPending &&
+    now - guard.programmaticScrollTs < windowMs &&
+    Math.abs(currentScrollTop - guard.lastProgrammaticScrollTop) <= tolerancePx
+  );
+}
+
 export interface VoiceScrollStepInput {
   desiredScroll: number;
   actualScrollTop: number;

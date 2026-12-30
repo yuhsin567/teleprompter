@@ -28,7 +28,25 @@ export interface RemoteSyncState {
   scrollRatio: number;
   elapsedSec: number;
   liveTranscript: string;
+  /** Optional voice alignment lock state (populated by protocol v2 delta ticks) */
+  isAligned?: boolean;
 }
+
+export interface RemoteCursorTick {
+  cursor: number;
+  ratio: number;
+  sec: number;
+  aligned: boolean;
+  running: boolean;
+  mode: PrompterMode;
+}
+
+export interface RemoteTranscriptTick {
+  liveTranscript: string;
+  speechStatus?: SpeechStatus;
+}
+
+export type RemoteClientRole = 'mirror' | 'remote';
 
 export type RemoteCommand =
   | { type: 'toggle-play' }
@@ -42,6 +60,14 @@ export type RemoteCommand =
 
 export type RemoteMessage =
   | { kind: 'state'; payload: RemoteSyncState }
+  | ({ kind: 'cursor-tick' } & RemoteCursorTick)
+  | ({ kind: 'transcript-tick' } & RemoteTranscriptTick)
+  | {
+      kind: 'hello';
+      protocolVersion: 2;
+      supportsDelta: true;
+      role?: RemoteClientRole;
+    }
   | { kind: 'command'; payload: RemoteCommand };
 
 export type RemoteConnectionStatus = 'idle' | 'connecting' | 'ready' | 'connected' | 'error';
