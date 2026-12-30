@@ -18,6 +18,7 @@ const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PEER_PREFIX = 'flowprompt-rm-';
 export const REMOTE_PROTOCOL_VERSION = 2;
 export const TRANSCRIPT_THROTTLE_MS = 250;
+export const LEGACY_STATE_THROTTLE_MS = 250;
 const TRANSCRIPT_WIRE_MAX_CHARS = 48;
 
 interface PeerCapabilities {
@@ -147,6 +148,9 @@ export class RemoteHostSession {
     speechStatus?: SpeechStatus;
   } | null = null;
   private lastSentTranscriptKey = '';
+  private lastLegacyFallbackFlushTs = -Infinity;
+  private legacyFallbackTimer: number | null = null;
+  private pendingLegacyStateGetter: (() => RemoteSyncState) | null = null;
 
   constructor(callbacks: RemoteHostCallbacks, roomCode = generateRoomCode()) {
     this.roomCode = normalizeRoomCode(roomCode);
@@ -215,6 +219,7 @@ export class RemoteHostSession {
               typeof msg.protocolVersion === 'number' ? msg.protocolVersion : REMOTE_PROTOCOL_VERSION;
             existing.supportsDelta = Boolean(msg.supportsDelta);
             existing.role = msg.role;
+            this.pruneLegacyFallbackTimerIfUnused();
           }
           return;
         }
@@ -242,11 +247,13 @@ export class RemoteHostSession {
 
       conn.on('close', () => {
         this.peers.delete(conn);
+        this.pruneLegacyFallbackTimerIfUnused();
         this.emitStatus();
       });
 
       conn.on('error', () => {
         this.peers.delete(conn);
+        this.pruneLegacyFallbackTimerIfUnused();
         this.emitStatus();
       });
     });
@@ -305,12 +312,93 @@ export class RemoteHostSession {
     return { deltaPeers, legacyPeers };
   }
 
+  private clearLegacyFallbackTimer(): void {
+    if (this.legacyFallbackTimer !== null) {
+      window.clearTimeout(this.legacyFallbackTimer);
+      this.legacyFallbackTimer = null;
+    }
+    this.pendingLegacyStateGetter = null;
+  }
+
+  private pruneLegacyFallbackTimerIfUnused(): void {
+    if (this.legacyFallbackTimer === null && !this.pendingLegacyStateGetter) return;
+    if (this.partitionPeers().legacyPeers.length === 0) {
+      this.clearLegacyFallbackTimer();
+    }
+  }
+
   /**
-   * Push full `kind: 'state'` snapshot to all connected peers (used for script/settings edits
-   * and explicit full state sync requests).
+   * Coalesce and throttle high-frequency delta fallbacks (`cursor-tick` + `transcript-tick`)
+   * for legacy v8 peers to at most once per 250ms with a trailing flush so rapid combined
+   * cursor+transcript updates never double full-state bandwidth while still guaranteeing
+   * final-state delivery.
+   */
+  private scheduleLegacyFallback(getState?: () => RemoteSyncState): void {
+    if (this.destroyed) return;
+    const { legacyPeers } = this.partitionPeers();
+    if (legacyPeers.length === 0) {
+      this.clearLegacyFallbackTimer();
+      return;
+    }
+
+    this.pendingLegacyStateGetter = getState ?? this.callbacks.getLatestState;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsed = now - this.lastLegacyFallbackFlushTs;
+
+    if (elapsed >= LEGACY_STATE_THROTTLE_MS) {
+      this.flushLegacyFallback();
+      return;
+    }
+
+    if (this.legacyFallbackTimer === null) {
+      const waitMs = Math.max(10, LEGACY_STATE_THROTTLE_MS - elapsed);
+      this.legacyFallbackTimer = window.setTimeout(() => {
+        this.legacyFallbackTimer = null;
+        this.flushLegacyFallback();
+      }, waitMs);
+    }
+  }
+
+  private flushLegacyFallback(): void {
+    if (this.destroyed || !this.pendingLegacyStateGetter) {
+      this.pendingLegacyStateGetter = null;
+      return;
+    }
+
+    const getter = this.pendingLegacyStateGetter;
+    this.pendingLegacyStateGetter = null;
+
+    const { legacyPeers } = this.partitionPeers();
+    if (legacyPeers.length === 0) return;
+
+    this.lastLegacyFallbackFlushTs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const fullState = getter();
+    const stateMsg: RemoteMessage = { kind: 'state', payload: fullState };
+    for (const conn of legacyPeers) {
+      this.sendTo(conn, stateMsg);
+    }
+    if (isTelemetryEnabled()) {
+      recordTelemetry({
+        type: 'peer_broadcast',
+        role: 'host',
+        cursor: fullState.cursor,
+        mode: fullState.mode,
+        peerPayloadBytes: measurePayloadBytes(stateMsg),
+        peerCount: legacyPeers.length,
+      });
+    }
+  }
+
+  /**
+   * Push full `kind: 'state'` snapshot immediately to all connected peers (used for
+   * script/settings edits and explicit full state sync requests).
    */
   broadcastState(state: RemoteSyncState): void {
     if (this.destroyed || this.peers.size === 0) return;
+    this.clearLegacyFallbackTimer();
+    this.lastLegacyFallbackFlushTs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
     const msg: RemoteMessage = { kind: 'state', payload: state };
     for (const conn of this.peers.keys()) {
       this.sendTo(conn, msg);
@@ -329,7 +417,7 @@ export class RemoteHostSession {
 
   /**
    * Push lightweight `< 120 B` `cursor-tick` delta to protocol v2 peers while automatically
-   * degrading to full `kind: 'state'` snapshots for legacy v8 peers.
+   * degrading to 250ms-throttled full `kind: 'state'` snapshots for legacy v8 peers.
    */
   broadcastCursorTick(
     tick: RemoteCursorTick,
@@ -356,27 +444,13 @@ export class RemoteHostSession {
     }
 
     if (legacyPeers.length > 0) {
-      const fullState = (getLegacyState ?? this.callbacks.getLatestState)();
-      const stateMsg: RemoteMessage = { kind: 'state', payload: fullState };
-      for (const conn of legacyPeers) {
-        this.sendTo(conn, stateMsg);
-      }
-      if (isTelemetryEnabled()) {
-        recordTelemetry({
-          type: 'peer_broadcast',
-          role: 'host',
-          cursor: fullState.cursor,
-          mode: fullState.mode,
-          peerPayloadBytes: measurePayloadBytes(stateMsg),
-          peerCount: legacyPeers.length,
-        });
-      }
+      this.scheduleLegacyFallback(getLegacyState);
     }
   }
 
   /**
    * Throttled (~250ms) lightweight live transcript / speech status broadcast without script content.
-   * Automatically degrades to full `kind: 'state'` for legacy v8 peers.
+   * Automatically degrades to 250ms-coalesced full `kind: 'state'` for legacy v8 peers.
    */
   broadcastTranscriptTick(
     liveTranscript: string,
@@ -441,21 +515,7 @@ export class RemoteHostSession {
     }
 
     if (legacyPeers.length > 0) {
-      const fullState = this.callbacks.getLatestState();
-      const stateMsg: RemoteMessage = { kind: 'state', payload: fullState };
-      for (const conn of legacyPeers) {
-        this.sendTo(conn, stateMsg);
-      }
-      if (isTelemetryEnabled()) {
-        recordTelemetry({
-          type: 'peer_broadcast',
-          role: 'host',
-          cursor: fullState.cursor,
-          mode: fullState.mode,
-          peerPayloadBytes: measurePayloadBytes(stateMsg),
-          peerCount: legacyPeers.length,
-        });
-      }
+      this.scheduleLegacyFallback();
     }
   }
 
@@ -466,6 +526,7 @@ export class RemoteHostSession {
       this.transcriptThrottleTimer = null;
     }
     this.pendingTranscript = null;
+    this.clearLegacyFallbackTimer();
     for (const conn of this.peers.keys()) {
       try {
         conn.close();

@@ -37,6 +37,11 @@ class MockWebSocket {
     this.onopen?.();
   }
 
+  triggerClose(code = 1006): void {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code });
+  }
+
   emitTranscript(payload: {
     transcript: string;
     is_final?: boolean;
@@ -166,6 +171,7 @@ describe('DeepgramSpeechProvider', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -323,6 +329,61 @@ describe('DeepgramSpeechProvider', () => {
       duration: 1.5,
     });
     expect(received).toEqual(['哈囉大家好', '歡迎回到今天的節目']);
+
+    provider.stop();
+  });
+
+  it('resets countdown audio watermark on WebSocket reconnect so post-reconnect opening words at 0.0s are never dropped', async () => {
+    vi.useFakeTimers();
+    const { MockAudioContext } = createMockAudioContextClass({ supportWorklet: true });
+    vi.stubGlobal('window', {
+      AudioContext: MockAudioContext,
+      setInterval: (...args: Parameters<typeof setInterval>) => globalThis.setInterval(...args),
+      clearInterval: (...args: Parameters<typeof clearInterval>) =>
+        globalThis.clearInterval(...args),
+      setTimeout: (...args: Parameters<typeof setTimeout>) => globalThis.setTimeout(...args),
+      clearTimeout: (...args: Parameters<typeof clearTimeout>) =>
+        globalThis.clearTimeout(...args),
+    });
+
+    const provider = new DeepgramSpeechProvider('dg-test-key');
+    const received: string[] = [];
+    provider.start('zh-TW', {
+      onResult: (evt) => received.push(evt.combinedTranscript),
+      onStatusChange: () => {},
+    });
+    await flushPromises();
+
+    const firstWs = MockWebSocket.instances[0];
+    firstWs.triggerOpen();
+
+    // Receive audio up to 3.0s and set countdown watermark at 3.0s
+    firstWs.emitTranscript({
+      transcript: '倒數準備中',
+      is_final: false,
+      start: 2.0,
+      duration: 1.0,
+    });
+    received.length = 0;
+    provider.clearBufferOnly();
+
+    // Simulate transient network drop -> schedules automatic reconnect after 800ms
+    firstWs.triggerClose(1006);
+    vi.advanceTimersByTime(850);
+    await flushPromises();
+
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const reconnectedWs = MockWebSocket.instances[1];
+    reconnectedWs.triggerOpen();
+
+    // New Deepgram WebSocket resets its timeline back to 0.0s; first sentence MUST be dispatched
+    reconnectedWs.emitTranscript({
+      transcript: '重連後第一句話',
+      is_final: false,
+      start: 0.0,
+      duration: 0.8,
+    });
+    expect(received).toEqual(['重連後第一句話']);
 
     provider.stop();
   });

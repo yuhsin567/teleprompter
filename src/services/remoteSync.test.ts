@@ -113,6 +113,7 @@ vi.mock('peerjs', () => ({
 }));
 
 import {
+  LEGACY_STATE_THROTTLE_MS,
   RemoteClientSession,
   RemoteHostSession,
   TRANSCRIPT_THROTTLE_MS,
@@ -413,6 +414,110 @@ describe('remoteSync lightweight protocol v2 & v8 backward compatibility', () =>
     expect(receivedStates[receivedStates.length - 1].content).toBe(longState.content);
 
     client.destroy();
+    host.destroy();
+  });
+
+  it('coalesces and throttles legacy v8 full-state fallbacks at 250ms while keeping v2 cursor-ticks immediate (<120B)', async () => {
+    vi.useFakeTimers();
+    let currentState = makeLongScriptState({ cursor: 10, liveTranscript: '' });
+
+    const host = new RemoteHostSession(
+      {
+        onStatusChange: () => {},
+        onCommand: () => {},
+        getLatestState: () => currentState,
+      },
+      'MIX250'
+    );
+    await flushMicrotasks();
+
+    // Modern v2 client
+    const v2States: RemoteSyncState[] = [];
+    const v2Client = new RemoteClientSession(
+      'MIX250',
+      {
+        onStatusChange: () => {},
+        onState: (s) => v2States.push(s),
+      },
+      { role: 'mirror' }
+    );
+    await flushMicrotasks();
+
+    // Legacy v8 client (no hello)
+    const legacyPeer = new FakePeer('legacy-v8-throttle');
+    await flushMicrotasks();
+    const legacyConn = legacyPeer.connect(roomCodeToPeerId('MIX250'));
+    const legacyReceived: RemoteMessage[] = [];
+    legacyConn.on('data', (raw) => {
+      legacyReceived.push(raw as RemoteMessage);
+    });
+    await flushMicrotasks();
+
+    // Clear initial connect snapshot
+    legacyReceived.length = 0;
+    v2States.length = 0;
+    clearTelemetry();
+
+    // Burst #1 at t = 0: both cursor-tick and transcript-tick fire together
+    currentState = { ...currentState, cursor: 100, liveTranscript: '第一句測試' };
+    host.broadcastCursorTick({
+      cursor: 100,
+      ratio: 0.1,
+      sec: 10,
+      aligned: true,
+      running: true,
+      mode: 'voice',
+    });
+    host.broadcastTranscriptTick('第一句測試', 'listening');
+
+    // Legacy v8 peer receives ONLY 1 full state (no duplicate from transcript-tick within <250ms)
+    expect(legacyReceived).toHaveLength(1);
+    expect(legacyReceived[0].kind).toBe('state');
+
+    // Burst #2 at t = 60ms (< 250ms): cursor and transcript advance again
+    vi.advanceTimersByTime(60);
+    currentState = { ...currentState, cursor: 135, liveTranscript: '第二句最新狀態' };
+    host.broadcastCursorTick({
+      cursor: 135,
+      ratio: 0.15,
+      sec: 12,
+      aligned: true,
+      running: true,
+      mode: 'voice',
+    });
+    host.broadcastTranscriptTick('第二句最新狀態', 'listening');
+
+    // v2 peer IMMEDIATELY gets both <120B cursor-ticks (100 & 135) plus the leading transcript-tick
+    expect(v2States[v2States.length - 1].cursor).toBe(135);
+    const v2SmallTicks = getTelemetryEvents().filter(
+      (e) => e.type === 'peer_broadcast' && (e.peerPayloadBytes ?? Infinity) < 120
+    );
+    expect(v2SmallTicks).toHaveLength(3);
+    expect(v2SmallTicks.map((e) => e.cursor)).toEqual([100, 100, 135]);
+
+    // Legacy v8 peer STILL has only 1 full state during the 250ms throttle window
+    expect(legacyReceived).toHaveLength(1);
+
+    // After 250ms throttle window elapses, trailing flush delivers latest cursor + transcript to v8 once
+    vi.advanceTimersByTime(LEGACY_STATE_THROTTLE_MS);
+    expect(legacyReceived).toHaveLength(2);
+    const trailingMsg = legacyReceived[1];
+    expect(trailingMsg.kind).toBe('state');
+    if (trailingMsg.kind === 'state') {
+      expect(trailingMsg.payload.cursor).toBe(135);
+      expect(trailingMsg.payload.liveTranscript).toBe('第二句最新狀態');
+    }
+
+    // Explicit full broadcastState (e.g. settings change) bypasses throttle and delivers immediately
+    currentState = { ...currentState, fontSize: 64 };
+    host.broadcastState(currentState);
+    expect(legacyReceived).toHaveLength(3);
+    if (legacyReceived[2].kind === 'state') {
+      expect(legacyReceived[2].payload.fontSize).toBe(64);
+    }
+
+    legacyPeer.destroy();
+    v2Client.destroy();
     host.destroy();
   });
 });

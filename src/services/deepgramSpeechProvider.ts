@@ -438,6 +438,9 @@ export class DeepgramSpeechProvider implements SpeechProvider {
 
   private async openSession(gen: number): Promise<void> {
     if (!this.shouldListen || this.sessionGen !== gen) return;
+    // Reset countdown watermark on every fresh WebSocket session because Deepgram's
+    // audio timeline restarts at 0.0s after network reconnects.
+    this.resetWatermarkState();
     this.callbacks?.onStatusChange('reconnecting', '正在連接 Deepgram 雲端語音…');
 
     try {
