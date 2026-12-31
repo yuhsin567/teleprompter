@@ -47,6 +47,9 @@ interface RemoteControllerViewProps {
 
 type RemoteTab = 'script' | 'controls' | 'edit';
 
+export const REMOTE_AUTO_SPEED_BUTTON_CLASS =
+  'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white active:bg-white/20 cursor-pointer';
+
 function formatClock(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
   const secs = Math.floor(totalSeconds % 60);
@@ -683,7 +686,7 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
                         })
                       }
                       aria-label="減慢捲動速度"
-                      className="rounded-xl bg-white/10 p-2 text-white active:bg-white/20 cursor-pointer"
+                      className={REMOTE_AUTO_SPEED_BUTTON_CLASS}
                     >
                       <Minus className="h-3.5 w-3.5" />
                     </button>
@@ -713,7 +716,7 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
                         })
                       }
                       aria-label="加快捲動速度"
-                      className="rounded-xl bg-white/10 p-2 text-white active:bg-white/20 cursor-pointer"
+                      className={REMOTE_AUTO_SPEED_BUTTON_CLASS}
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>

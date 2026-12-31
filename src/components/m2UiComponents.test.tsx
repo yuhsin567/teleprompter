@@ -36,6 +36,7 @@ import {
 } from './PrompterStageChrome';
 import { PrompterScriptContent } from './PrompterScriptContent';
 import { PrompterView, resolveDisplayTranscriptParts } from './PrompterView';
+import { REMOTE_AUTO_SPEED_BUTTON_CLASS } from './RemoteControllerView';
 
 describe('M2-UI components, 3-theme styles, and store preset sync', () => {
   beforeEach(() => {
@@ -44,6 +45,12 @@ describe('M2-UI components, 3-theme styles, and store preset sync', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('keeps remote auto-speed buttons at a compact 44x44px touch target', () => {
+    expect(REMOTE_AUTO_SPEED_BUTTON_CLASS).toContain('h-11 w-11');
+    expect(REMOTE_AUTO_SPEED_BUTTON_CLASS).toContain('shrink-0');
+    expect(REMOTE_AUTO_SPEED_BUTTON_CLASS).toContain('items-center justify-center');
   });
 
   it('renders EyeLineReadingBand soft band and pure 4-state status dot across all 4 states & 3 themes', () => {
