@@ -151,16 +151,20 @@ const PrompterParagraph = React.memo<PrompterParagraphProps>(
                 localRanges
               ) === 'current';
 
-            let pillShape = 'rounded-md border px-1';
+            // Non-reflowing inset ring/shadow pill so advancing cursor never adds horizontal width (~0px reflow)
+            let pillShape = `rounded-md ring-1 ring-inset ${theme.activeBorder}`;
             if (prevIsCurrent && nextIsCurrent) {
-              pillShape = 'rounded-none border-y';
+              pillShape =
+                'rounded-none shadow-[inset_0_1px_0_0_var(--fp-pill-ring),inset_0_-1px_0_0_var(--fp-pill-ring)]';
             } else if (!prevIsCurrent && nextIsCurrent) {
-              pillShape = 'rounded-l-md border-y border-l pl-1';
+              pillShape =
+                'rounded-l-md shadow-[inset_1px_0_0_0_var(--fp-pill-ring),inset_0_1px_0_0_var(--fp-pill-ring),inset_0_-1px_0_0_var(--fp-pill-ring)]';
             } else if (prevIsCurrent && !nextIsCurrent) {
-              pillShape = 'rounded-r-md border-y border-r pr-1';
+              pillShape =
+                'rounded-r-md shadow-[inset_-1px_0_0_0_var(--fp-pill-ring),inset_0_1px_0_0_var(--fp-pill-ring),inset_0_-1px_0_0_var(--fp-pill-ring)]';
             }
 
-            segClass += ` ${pillShape} ${theme.activeBg} ${theme.activeBorder}`;
+            segClass += ` ${pillShape} ${theme.activeBg}`;
           } else if (focusTier === 'read' && dimReadText) {
             segClass += ` rounded-md ${theme.readText}`;
           } else if (focusTier === 'next') {
@@ -290,14 +294,17 @@ export const PrompterScriptContent = React.memo<PrompterScriptContentProps>(
         ref={contentRef}
         onClick={handleClick}
         className="mx-auto transition-[max-width] duration-200"
-        style={{
-          maxWidth: `${contentWidth}%`,
-          paddingTop: `${guideLinePosition}vh`,
-          paddingBottom: '68vh',
-          paddingLeft: '1.5rem',
-          paddingRight: '1.5rem',
-          transform: mirrorTransform || undefined,
-        }}
+        style={
+          {
+            maxWidth: `${contentWidth}%`,
+            paddingTop: `${guideLinePosition}vh`,
+            paddingBottom: '68vh',
+            paddingLeft: '1.5rem',
+            paddingRight: '1.5rem',
+            transform: mirrorTransform || undefined,
+            '--fp-pill-ring': theme.activeRingColor,
+          } as React.CSSProperties
+        }
       >
         <div
           className={`font-medium tracking-wide ${theme.text}`}

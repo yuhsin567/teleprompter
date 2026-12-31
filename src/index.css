@@ -119,3 +119,12 @@
 .fp-dot-reconnecting {
   animation: fp-blink 0.9s steps(2, start) infinite;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .fp-dot-tracking,
+  .fp-dot-waiting,
+  .fp-dot-catching,
+  .fp-dot-reconnecting {
+    animation: none;
+  }
+}

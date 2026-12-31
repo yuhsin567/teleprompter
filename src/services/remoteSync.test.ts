@@ -114,11 +114,19 @@ vi.mock('peerjs', () => ({
 
 import {
   LEGACY_STATE_THROTTLE_MS,
+  MAX_SCRIPT_CONTENT_LENGTH,
+  MAX_SCRIPT_TITLE_LENGTH,
+  MAX_TRANSCRIPT_LENGTH,
   RemoteClientSession,
   RemoteHostSession,
   TRANSCRIPT_THROTTLE_MS,
   buildCursorTickMessage,
   roomCodeToPeerId,
+  sanitizeCursorTickPatch,
+  sanitizeRemoteCommand,
+  sanitizeRemoteSettingsPatch,
+  sanitizeRemoteSyncState,
+  sanitizeTranscriptTickPatch,
 } from './remoteSync';
 
 function makeLongScriptState(overrides: Partial<RemoteSyncState> = {}): RemoteSyncState {
@@ -626,5 +634,302 @@ describe('remoteSync lightweight protocol v2 & v8 backward compatibility', () =>
     legacyPeer.destroy();
     mirrorClient.destroy();
     host.destroy();
+  });
+
+  it('M-01: blocks sensitive/disallowed keys, rejects invalid enums, clamps numeric bounds, and guards update-script on Host', async () => {
+    // 1. Sensitive & prototype-pollution keys strictly blocked
+    const maliciousPatch = JSON.parse(
+      '{"deepgramApiKey":"dg-evil-key","speechEngine":"deepgram","selectedMicId":"mic-99","micNoiseGate":0.9,"language":"en-US","__proto__":{"polluted":true},"constructor":{},"prototype":{},"unknownKey":123}'
+    );
+    expect(sanitizeRemoteSettingsPatch(maliciousPatch)).toBeNull();
+
+    // 2. Mixed malicious + valid patch keeps ONLY sanitized allowed keys
+    const mixed = sanitizeRemoteSettingsPatch({
+      deepgramApiKey: 'dg-secret-overwrite',
+      speechEngine: 'deepgram',
+      selectedMicId: 'bad-mic',
+      micNoiseGate: 0.4,
+      theme: 'invalid-theme',
+      sensitivity: 'bogus',
+      followPreset: 'turbo',
+      mirrorHorizontal: 'true',
+      fontSize: 9999,
+      lineHeight: 0.5,
+      contentWidth: 10,
+      guideLinePosition: 99,
+      scrollLeadLines: 12,
+      autoScrollSpeed: 999,
+      wordsPerMinute: 10,
+      countdownSeconds: 99,
+      mirrorVertical: true,
+    });
+    expect(mixed).toEqual({
+      fontSize: 160,
+      lineHeight: 1.3,
+      contentWidth: 45,
+      guideLinePosition: 50,
+      scrollLeadLines: 2.5,
+      autoScrollSpeed: 220,
+      wordsPerMinute: 120,
+      countdownSeconds: 5,
+      mirrorVertical: true,
+    });
+
+    // 3. NaN / Infinity / invalid commands rejected or safely clamped
+    expect(sanitizeRemoteCommand({ type: 'set-mode', mode: 'hacked' })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'jump-token', tokenIndex: NaN })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'jump-token', tokenIndex: Infinity })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'jump-token', tokenIndex: -5 })).toEqual({
+      type: 'jump-token',
+      tokenIndex: 0,
+    });
+    expect(sanitizeRemoteCommand({ type: 'nudge-cursor', delta: NaN })).toBeNull();
+    expect(sanitizeRemoteCommand({ type: 'nudge-cursor', delta: 999999 })).toEqual({
+      type: 'nudge-cursor',
+      delta: 10_000,
+    });
+    expect(
+      sanitizeRemoteCommand({ type: 'update-settings', patch: { theme: 'nope' } })
+    ).toBeNull();
+
+    // 4. update-script type & length guard (allows valid max length, rejects oversized/non-string)
+    expect(sanitizeRemoteCommand({ type: 'update-script', content: 12345 })).toBeNull();
+    expect(
+      sanitizeRemoteCommand({
+        type: 'update-script',
+        title: 'ok',
+        content: 'a'.repeat(MAX_SCRIPT_CONTENT_LENGTH + 1),
+      })
+    ).toBeNull();
+    expect(
+      sanitizeRemoteCommand({
+        type: 'update-script',
+        title: 't'.repeat(MAX_SCRIPT_TITLE_LENGTH + 1),
+        content: 'valid',
+      })
+    ).toBeNull();
+    expect(
+      sanitizeRemoteCommand({
+        type: 'update-script',
+        title: 't'.repeat(MAX_SCRIPT_TITLE_LENGTH),
+        content: 'a'.repeat(MAX_SCRIPT_CONTENT_LENGTH),
+      })
+    ).not.toBeNull();
+
+    // 5. End-to-end RemoteHostSession drops malicious commands before invoking onCommand
+    const receivedCommands: unknown[] = [];
+    const host = new RemoteHostSession(
+      {
+        onStatusChange: () => {},
+        onCommand: (cmd) => receivedCommands.push(cmd),
+        getLatestState: () => makeLongScriptState(),
+      },
+      'SEC001'
+    );
+    await flushMicrotasks();
+
+    const attackerPeer = new FakePeer('attacker-peer');
+    await flushMicrotasks();
+    const attackerConn = attackerPeer.connect(roomCodeToPeerId('SEC001'));
+    await flushMicrotasks();
+
+    attackerConn.send({
+      kind: 'command',
+      payload: {
+        type: 'update-settings',
+        patch: { deepgramApiKey: 'stolen', theme: 'crash-me', fontSize: 1e9 },
+      },
+    } as unknown as RemoteMessage);
+    attackerConn.send({
+      kind: 'command',
+      payload: {
+        type: 'update-settings',
+        patch: { deepgramApiKey: 'only-secret', micNoiseGate: 0.4 },
+      },
+    } as unknown as RemoteMessage);
+    attackerConn.send({
+      kind: 'command',
+      payload: { type: 'update-script', content: 'x'.repeat(MAX_SCRIPT_CONTENT_LENGTH + 10) },
+    } as unknown as RemoteMessage);
+    attackerConn.send({
+      kind: 'command',
+      payload: { type: 'set-mode', mode: 'invalid-mode' },
+    } as unknown as RemoteMessage);
+
+    // Only the clamped safe `fontSize` field should survive from command #1
+    expect(receivedCommands).toEqual([
+      { type: 'update-settings', patch: { fontSize: 160 } },
+    ]);
+
+    attackerPeer.destroy();
+    host.destroy();
+  });
+
+  it('M-02: sanitizes malformed state, cursor-tick, and transcript-tick messages on RemoteClientSession without crashing', async () => {
+    // 1. Direct helper checks
+    expect(sanitizeRemoteSyncState(null)).toBeNull();
+    expect(sanitizeRemoteSyncState({ content: 123 })).toBeNull();
+    expect(
+      sanitizeRemoteSyncState({ content: 'x'.repeat(MAX_SCRIPT_CONTENT_LENGTH + 1) })
+    ).toBeNull();
+
+    const dirtyState = sanitizeRemoteSyncState({
+      title: 't'.repeat(MAX_SCRIPT_TITLE_LENGTH + 50),
+      content: '測試講稿內容',
+      cursor: -99,
+      speakableCount: 1e9,
+      mode: 'alien',
+      isRunning: 'yes',
+      speechStatus: 'exploded',
+      fontSize: NaN,
+      lineHeight: 99,
+      autoScrollSpeed: -50,
+      mirrorHorizontal: 'nope',
+      mirrorVertical: true,
+      contentWidth: 500,
+      guideLinePosition: -10,
+      theme: 'invalid-theme',
+      showReadingGuide: 1,
+      dimReadText: null,
+      scrollLeadLines: 10,
+      scrollRatio: 42,
+      elapsedSec: Infinity,
+      liveTranscript: 99999,
+      followPreset: 'unknown',
+      trackingState: 'unknown',
+      isAligned: 'true',
+    });
+    expect(dirtyState).not.toBeNull();
+    expect(dirtyState!.title.length).toBe(MAX_SCRIPT_TITLE_LENGTH);
+    expect(dirtyState!.cursor).toBe(0);
+    expect(dirtyState!.speakableCount).toBe(999999);
+    expect(dirtyState!.mode).toBe('voice');
+    expect(dirtyState!.isRunning).toBe(false);
+    expect(dirtyState!.speechStatus).toBe('idle');
+    expect(dirtyState!.fontSize).toBe(52);
+    expect(dirtyState!.lineHeight).toBe(2.2);
+    expect(dirtyState!.autoScrollSpeed).toBe(15);
+    expect(dirtyState!.mirrorHorizontal).toBe(false);
+    expect(dirtyState!.mirrorVertical).toBe(true);
+    expect(dirtyState!.contentWidth).toBe(95);
+    expect(dirtyState!.guideLinePosition).toBe(20);
+    expect(dirtyState!.theme).toBe('obsidian');
+    expect(dirtyState!.showReadingGuide).toBe(true);
+    expect(dirtyState!.dimReadText).toBe(true);
+    expect(dirtyState!.scrollLeadLines).toBe(2.5);
+    expect(dirtyState!.scrollRatio).toBe(1);
+    expect(dirtyState!.elapsedSec).toBe(0);
+    expect(dirtyState!.liveTranscript).toBe('');
+    expect(dirtyState!.followPreset).toBe('standard');
+    expect(dirtyState!.trackingState).toBeUndefined();
+    expect(dirtyState!.isAligned).toBeUndefined();
+
+    expect(
+      sanitizeCursorTickPatch({
+        cursor: NaN,
+        ratio: Infinity,
+        sec: 'bad',
+        aligned: 1,
+        running: 'true',
+        mode: 'bad',
+        s: 99,
+      })
+    ).toBeNull();
+    expect(
+      sanitizeCursorTickPatch({
+        cursor: 9999999,
+        ratio: -0.5,
+        sec: 120.4,
+        aligned: true,
+        running: false,
+        mode: 'auto',
+        s: 2,
+      })
+    ).toEqual({
+      cursor: 999999,
+      scrollRatio: 0,
+      elapsedSec: 120,
+      isAligned: true,
+      isRunning: false,
+      mode: 'auto',
+      trackingState: 'catching',
+    });
+
+    expect(sanitizeTranscriptTickPatch({ liveTranscript: 12345 })).toBeNull();
+    const longTranscript = sanitizeTranscriptTickPatch({
+      liveTranscript: '字'.repeat(MAX_TRANSCRIPT_LENGTH + 40),
+      speechStatus: 'bad-status',
+    });
+    expect(longTranscript).toEqual({
+      liveTranscript: '字'.repeat(MAX_TRANSCRIPT_LENGTH),
+    });
+
+    // 2. End-to-end RemoteClientSession ignores malformed ticks and clamps finite out-of-range ticks
+    const receivedStates: RemoteSyncState[] = [];
+    const rogueHost = new FakePeer(roomCodeToPeerId('ROGUE1'));
+    let hostConnRef: { emit: (event: string, ...args: unknown[]) => void; send: (d: RemoteMessage) => void } | null = null;
+    rogueHost.on('connection', (conn) => {
+      hostConnRef = conn as typeof hostConnRef;
+    });
+    await flushMicrotasks();
+
+    const client = new RemoteClientSession('ROGUE1', {
+      onStatusChange: () => {},
+      onState: (s) => receivedStates.push(s),
+    });
+    await flushMicrotasks();
+
+    // Send malformed initial state with invalid theme + non-string liveTranscript
+    hostConnRef!.send({
+      kind: 'state',
+      payload: {
+        ...makeLongScriptState({ cursor: 50, liveTranscript: '初始字幕' }),
+        theme: 'boom',
+        liveTranscript: { not: 'a string' },
+      },
+    } as unknown as RemoteMessage);
+    expect(receivedStates).toHaveLength(1);
+    expect(receivedStates[0].theme).toBe('obsidian');
+    expect(receivedStates[0].liveTranscript).toBe('');
+
+    // Non-string transcript-tick dropped completely
+    hostConnRef!.send({
+      kind: 'transcript-tick',
+      liveTranscript: 42,
+      speechStatus: 'listening',
+    } as unknown as RemoteMessage);
+    expect(receivedStates).toHaveLength(1);
+
+    // Out-of-range cursor-tick safely clamped & invalid mode/NaN sec ignored
+    hostConnRef!.send({
+      kind: 'cursor-tick',
+      cursor: 12345678,
+      ratio: 7.5,
+      sec: NaN,
+      aligned: 'nope',
+      running: true,
+      mode: 'bogus',
+      s: 1,
+    } as unknown as RemoteMessage);
+    expect(receivedStates).toHaveLength(2);
+    expect(receivedStates[1].cursor).toBe(999999);
+    expect(receivedStates[1].scrollRatio).toBe(1);
+    expect(receivedStates[1].elapsedSec).toBe(0);
+    expect(receivedStates[1].mode).toBe('voice');
+    expect(receivedStates[1].isRunning).toBe(true);
+    expect(receivedStates[1].trackingState).toBe('waiting');
+
+    // Valid transcript-tick truncated cleanly to MAX_TRANSCRIPT_LENGTH
+    hostConnRef!.send({
+      kind: 'transcript-tick',
+      liveTranscript: '話'.repeat(MAX_TRANSCRIPT_LENGTH + 20),
+      speechStatus: 'listening',
+    } as unknown as RemoteMessage);
+    expect(receivedStates).toHaveLength(3);
+    expect(receivedStates[2].liveTranscript.length).toBe(MAX_TRANSCRIPT_LENGTH);
+    expect(receivedStates[2].speechStatus).toBe('listening');
+
+    client.destroy();
+    rogueHost.destroy();
   });
 });

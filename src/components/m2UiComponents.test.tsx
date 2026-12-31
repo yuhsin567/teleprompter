@@ -31,10 +31,11 @@ import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import {
   EyeLineReadingBand,
   PROMPTER_THEME_STYLES,
+  getPrompterThemeStyle,
   isStageBlankMarginTarget,
 } from './PrompterStageChrome';
 import { PrompterScriptContent } from './PrompterScriptContent';
-import { PrompterView } from './PrompterView';
+import { PrompterView, resolveDisplayTranscriptParts } from './PrompterView';
 
 describe('M2-UI components, 3-theme styles, and store preset sync', () => {
   beforeEach(() => {
@@ -65,8 +66,39 @@ describe('M2-UI components, 3-theme styles, and store preset sync', () => {
         expect(html).toContain('data-testid="reading-guide-band"');
         expect(html).toContain('data-testid="tracking-status-dot"');
         expect(html).toContain(`data-tracking-state="${state}"`);
+        expect(html).toContain('class="sr-only" role="status" aria-live="polite"');
       }
     }
+
+    // Status dot clears left chevron on <640px mobile viewports
+    const mobileClearanceHtml = renderToStaticMarkup(
+      <EyeLineReadingBand
+        guideLinePosition={32}
+        lineHeightPx={80}
+        showReadingGuide={true}
+        trackingState="tracking"
+        themeKey="obsidian"
+      />
+    );
+    expect(mobileClearanceHtml).toContain('left-7');
+    expect(mobileClearanceHtml).toContain('sm:left-8');
+
+    // Invalid / prototype-polluting theme keys safely fall back to obsidian without throwing
+    expect(getPrompterThemeStyle('invalid-theme')).toBe(PROMPTER_THEME_STYLES.obsidian);
+    expect(getPrompterThemeStyle('__proto__')).toBe(PROMPTER_THEME_STYLES.obsidian);
+    expect(getPrompterThemeStyle('constructor')).toBe(PROMPTER_THEME_STYLES.obsidian);
+    expect(getPrompterThemeStyle(undefined)).toBe(PROMPTER_THEME_STYLES.obsidian);
+    expect(() =>
+      renderToStaticMarkup(
+        <EyeLineReadingBand
+          guideLinePosition={32}
+          lineHeightPx={80}
+          showReadingGuide={true}
+          trackingState="tracking"
+          themeKey={'nonexistent' as 'obsidian'}
+        />
+      )
+    ).not.toThrow();
 
     // Status dot remains visible even when showReadingGuide is turned off
     const dotOnlyHtml = renderToStaticMarkup(
@@ -122,6 +154,77 @@ describe('M2-UI components, 3-theme styles, and store preset sync', () => {
     expect(html).toContain('data-token-index="0" data-active="false" data-focus-tier="read"');
     expect(html).toContain('data-token-index="3" data-active="false" data-focus-tier="current"');
     expect(html).toContain('data-token-index="6" data-active="false" data-focus-tier="next"');
+
+    // Current focus pill must use zero-width inset ring/shadow (no border / px-1 horizontal growth)
+    expect(html).not.toMatch(/class="[^"]*\b(px-1|pl-1|pr-1|border-y|border-l|border-r)\b[^"]*"[^>]*data-focus-tier="current"/);
+    expect(html).not.toContain('border-cyan-400/45');
+    expect(html).toContain('--fp-pill-ring');
+  });
+
+  it('preserves finalized transcript display during interim-only ASR events', () => {
+    // Final + interim combined event sets both solid final and italic interim
+    expect(
+      resolveDisplayTranscriptParts(
+        {
+          finalTranscript: '各位觀眾朋友大家好',
+          interimTranscript: '歡迎來到今天的節目',
+          combinedTranscript: '各位觀眾朋友大家好 歡迎來到今天的節目',
+          isFinal: true,
+        },
+        ''
+      )
+    ).toEqual({
+      finalText: '各位觀眾朋友大家好',
+      interimText: '歡迎來到今天的節目',
+    });
+
+    // Interim-only event (empty finalTranscript) strips trailing interim from combinedTranscript
+    expect(
+      resolveDisplayTranscriptParts(
+        {
+          finalTranscript: '',
+          interimTranscript: '歡迎來到今天的節目',
+          combinedTranscript: '各位觀眾朋友大家好 歡迎來到今天的節目',
+          isFinal: false,
+        },
+        ''
+      )
+    ).toEqual({
+      finalText: '各位觀眾朋友大家好',
+      interimText: '歡迎來到今天的節目',
+    });
+
+    // Interim-only event where combined equals interim retains previous finalized line
+    expect(
+      resolveDisplayTranscriptParts(
+        {
+          finalTranscript: '',
+          interimTranscript: '正在辨識中',
+          combinedTranscript: '正在辨識中',
+          isFinal: false,
+        },
+        '上一句已確認'
+      )
+    ).toEqual({
+      finalText: '上一句已確認',
+      interimText: '正在辨識中',
+    });
+
+    // Final-only event updates final and clears interim
+    expect(
+      resolveDisplayTranscriptParts(
+        {
+          finalTranscript: '',
+          interimTranscript: '',
+          combinedTranscript: '已完整確認的句子',
+          isFinal: true,
+        },
+        '舊句子'
+      )
+    ).toEqual({
+      finalText: '已完整確認的句子',
+      interimText: '',
+    });
   });
 
   it('renders PrompterView with follow-preset capsule, reading band, status dot, and iPad honest feedback pulse when on Apple mobile', () => {

@@ -7,7 +7,19 @@ import type {
   RemoteMessage,
   RemoteSyncState,
 } from '../types/remote';
-import type { SpeechStatus } from '../types/teleprompter';
+import type {
+  AlignmentSensitivity,
+  FollowPreset,
+  PrompterMode,
+  PrompterSettings,
+  PrompterTheme,
+  SpeechStatus,
+  TrackingState,
+} from '../types/teleprompter';
+import {
+  DEFAULT_FOLLOW_PRESET,
+  isFollowPreset,
+} from '../engine/followPresets';
 import {
   decodeTrackingStateCode,
   encodeTrackingStateCode,
@@ -38,6 +50,353 @@ function roundScrollRatio(ratio: number): number {
 
 const MAX_WIRE_CURSOR = 999999;
 const MAX_WIRE_SEC = 99999;
+export const MAX_SCRIPT_TITLE_LENGTH = 500;
+export const MAX_SCRIPT_CONTENT_LENGTH = 200_000;
+export const MAX_TRANSCRIPT_LENGTH = 256;
+export const MAX_CURSOR_DELTA = 10_000;
+
+/**
+ * Strict allowlist of host settings that remote controllers are permitted to update.
+ * Sensitive / device-local keys (`deepgramApiKey`, `speechEngine`, `selectedMicId`,
+ * `micNoiseGate`, `language`) are deliberately excluded.
+ */
+export const ALLOWED_REMOTE_SETTING_KEYS: ReadonlySet<keyof PrompterSettings> = new Set<
+  keyof PrompterSettings
+>([
+  'fontSize',
+  'lineHeight',
+  'contentWidth',
+  'guideLinePosition',
+  'scrollLeadLines',
+  'autoScrollSpeed',
+  'mirrorHorizontal',
+  'mirrorVertical',
+  'theme',
+  'sensitivity',
+  'followPreset',
+  'showReadingGuide',
+  'dimReadText',
+  'showLiveTranscript',
+  'wordsPerMinute',
+  'countdownSeconds',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPrompterMode(value: unknown): value is PrompterMode {
+  return value === 'voice' || value === 'auto' || value === 'manual';
+}
+
+function isPrompterTheme(value: unknown): value is PrompterTheme {
+  return (
+    value === 'obsidian' ||
+    value === 'pure-black' ||
+    value === 'contrast-yellow'
+  );
+}
+
+function isAlignmentSensitivity(value: unknown): value is AlignmentSensitivity {
+  return value === 'strict' || value === 'balanced' || value === 'relaxed';
+}
+
+function isSpeechStatus(value: unknown): value is SpeechStatus {
+  return (
+    value === 'idle' ||
+    value === 'listening' ||
+    value === 'reconnecting' ||
+    value === 'error' ||
+    value === 'unsupported'
+  );
+}
+
+function isTrackingState(value: unknown): value is TrackingState {
+  return (
+    value === 'tracking' ||
+    value === 'waiting' ||
+    value === 'catching' ||
+    value === 'reconnecting'
+  );
+}
+
+function clampFinite(
+  value: unknown,
+  min: number,
+  max: number,
+  decimals = 0
+): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const clamped = Math.min(max, Math.max(min, value));
+  if (decimals <= 0) return Math.round(clamped);
+  const factor = 10 ** decimals;
+  return Math.round(clamped * factor) / factor;
+}
+
+/**
+ * Validate and sanitize an untrusted remote `update-settings` patch against
+ * `ALLOWED_REMOTE_SETTING_KEYS`, enforcing strict types and numeric bounds.
+ * Returns `null` if no valid allowlisted fields remain.
+ */
+export function sanitizeRemoteSettingsPatch(
+  raw: unknown
+): Partial<PrompterSettings> | null {
+  if (!isPlainObject(raw)) return null;
+  const out: Partial<PrompterSettings> = {};
+  let accepted = 0;
+
+  const setField = <K extends keyof PrompterSettings>(
+    key: K,
+    val: PrompterSettings[K] | undefined
+  ) => {
+    if (val !== undefined) {
+      out[key] = val;
+      accepted += 1;
+    }
+  };
+
+  for (const key of ALLOWED_REMOTE_SETTING_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const val = raw[key];
+
+    switch (key) {
+      case 'fontSize':
+        setField('fontSize', clampFinite(val, 28, 160, 0));
+        break;
+      case 'lineHeight':
+        setField('lineHeight', clampFinite(val, 1.3, 2.2, 2));
+        break;
+      case 'contentWidth':
+        setField('contentWidth', clampFinite(val, 45, 95, 0));
+        break;
+      case 'guideLinePosition':
+        setField('guideLinePosition', clampFinite(val, 20, 50, 0));
+        break;
+      case 'scrollLeadLines':
+        setField('scrollLeadLines', clampFinite(val, 0, 2.5, 2));
+        break;
+      case 'autoScrollSpeed':
+        setField('autoScrollSpeed', clampFinite(val, 15, 220, 0));
+        break;
+      case 'wordsPerMinute':
+        setField('wordsPerMinute', clampFinite(val, 120, 340, 0));
+        break;
+      case 'countdownSeconds':
+        setField('countdownSeconds', clampFinite(val, 0, 5, 0));
+        break;
+      case 'mirrorHorizontal':
+      case 'mirrorVertical':
+      case 'showReadingGuide':
+      case 'dimReadText':
+      case 'showLiveTranscript':
+        if (typeof val === 'boolean') {
+          setField(key, val);
+        }
+        break;
+      case 'theme':
+        if (isPrompterTheme(val)) {
+          setField('theme', val);
+        }
+        break;
+      case 'sensitivity':
+        if (isAlignmentSensitivity(val)) {
+          setField('sensitivity', val);
+        }
+        break;
+      case 'followPreset':
+        if (isFollowPreset(val)) {
+          setField('followPreset', val as FollowPreset);
+        }
+        break;
+    }
+  }
+
+  return accepted > 0 ? out : null;
+}
+
+/**
+ * Validate and sanitize an untrusted `RemoteCommand` received over WebRTC.
+ * Returns `null` for malformed, disallowed, or oversized commands.
+ */
+export function sanitizeRemoteCommand(raw: unknown): RemoteCommand | null {
+  if (!isPlainObject(raw) || typeof raw.type !== 'string') return null;
+
+  switch (raw.type) {
+    case 'toggle-play':
+      return { type: 'toggle-play' };
+    case 'reset':
+      return { type: 'reset' };
+    case 'request-state':
+      return { type: 'request-state' };
+    case 'set-mode':
+      return isPrompterMode(raw.mode) ? { type: 'set-mode', mode: raw.mode } : null;
+    case 'jump-token': {
+      const tokenIndex = clampFinite(raw.tokenIndex, 0, MAX_WIRE_CURSOR, 0);
+      return tokenIndex !== undefined ? { type: 'jump-token', tokenIndex } : null;
+    }
+    case 'nudge-cursor': {
+      const delta = clampFinite(raw.delta, -MAX_CURSOR_DELTA, MAX_CURSOR_DELTA, 0);
+      return delta !== undefined ? { type: 'nudge-cursor', delta } : null;
+    }
+    case 'update-settings': {
+      const patch = sanitizeRemoteSettingsPatch(raw.patch);
+      return patch ? { type: 'update-settings', patch } : null;
+    }
+    case 'update-script': {
+      if (
+        typeof raw.content !== 'string' ||
+        raw.content.length > MAX_SCRIPT_CONTENT_LENGTH
+      ) {
+        return null;
+      }
+      if (raw.title !== undefined) {
+        if (
+          typeof raw.title !== 'string' ||
+          raw.title.length > MAX_SCRIPT_TITLE_LENGTH
+        ) {
+          return null;
+        }
+        return { type: 'update-script', title: raw.title, content: raw.content };
+      }
+      return { type: 'update-script', content: raw.content };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Validate and sanitize an incoming full `RemoteSyncState` snapshot on the client.
+ * Returns `null` if the payload is not a valid object or carries an invalid/oversized script.
+ */
+export function sanitizeRemoteSyncState(raw: unknown): RemoteSyncState | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.content !== 'string' ||
+    raw.content.length > MAX_SCRIPT_CONTENT_LENGTH
+  ) {
+    return null;
+  }
+
+  const title =
+    typeof raw.title === 'string'
+      ? raw.title.slice(0, MAX_SCRIPT_TITLE_LENGTH)
+      : '';
+  const liveTranscript =
+    typeof raw.liveTranscript === 'string'
+      ? raw.liveTranscript.slice(-MAX_TRANSCRIPT_LENGTH)
+      : '';
+
+  const sanitized: RemoteSyncState = {
+    title,
+    content: raw.content,
+    cursor: clampFinite(raw.cursor, 0, MAX_WIRE_CURSOR, 0) ?? 0,
+    speakableCount: clampFinite(raw.speakableCount, 0, MAX_WIRE_CURSOR, 0) ?? 0,
+    mode: isPrompterMode(raw.mode) ? raw.mode : 'voice',
+    isRunning: typeof raw.isRunning === 'boolean' ? raw.isRunning : false,
+    speechStatus: isSpeechStatus(raw.speechStatus) ? raw.speechStatus : 'idle',
+    fontSize: clampFinite(raw.fontSize, 28, 160, 0) ?? 52,
+    lineHeight: clampFinite(raw.lineHeight, 1.3, 2.2, 2) ?? 1.6,
+    autoScrollSpeed: clampFinite(raw.autoScrollSpeed, 15, 220, 0) ?? 65,
+    mirrorHorizontal:
+      typeof raw.mirrorHorizontal === 'boolean' ? raw.mirrorHorizontal : false,
+    mirrorVertical:
+      typeof raw.mirrorVertical === 'boolean' ? raw.mirrorVertical : false,
+    contentWidth: clampFinite(raw.contentWidth, 45, 95, 0) ?? 72,
+    guideLinePosition: clampFinite(raw.guideLinePosition, 20, 50, 0) ?? 32,
+    theme: isPrompterTheme(raw.theme) ? raw.theme : 'obsidian',
+    showReadingGuide:
+      typeof raw.showReadingGuide === 'boolean' ? raw.showReadingGuide : true,
+    dimReadText: typeof raw.dimReadText === 'boolean' ? raw.dimReadText : true,
+    scrollLeadLines: clampFinite(raw.scrollLeadLines, 0, 2.5, 2) ?? 1.0,
+    scrollRatio:
+      typeof raw.scrollRatio === 'number' && Number.isFinite(raw.scrollRatio)
+        ? roundScrollRatio(raw.scrollRatio)
+        : 0,
+    elapsedSec: clampFinite(raw.elapsedSec, 0, MAX_WIRE_SEC, 0) ?? 0,
+    liveTranscript,
+    followPreset: isFollowPreset(raw.followPreset)
+      ? raw.followPreset
+      : DEFAULT_FOLLOW_PRESET,
+  };
+
+  if (typeof raw.isAligned === 'boolean') {
+    sanitized.isAligned = raw.isAligned;
+  }
+  if (isTrackingState(raw.trackingState)) {
+    sanitized.trackingState = raw.trackingState;
+  }
+
+  return sanitized;
+}
+
+/**
+ * Validate and sanitize an incoming `cursor-tick` delta into a partial state patch.
+ * Invalid fields are omitted so existing valid client state is preserved; returns `null`
+ * if no valid field is present.
+ */
+export function sanitizeCursorTickPatch(
+  raw: unknown
+): Partial<RemoteSyncState> | null {
+  if (!isPlainObject(raw)) return null;
+  const patch: Partial<RemoteSyncState> = {};
+  let accepted = 0;
+
+  const cursor = clampFinite(raw.cursor, 0, MAX_WIRE_CURSOR, 0);
+  if (cursor !== undefined) {
+    patch.cursor = cursor;
+    accepted += 1;
+  }
+  if (typeof raw.ratio === 'number' && Number.isFinite(raw.ratio)) {
+    patch.scrollRatio = roundScrollRatio(raw.ratio);
+    accepted += 1;
+  }
+  const sec = clampFinite(raw.sec, 0, MAX_WIRE_SEC, 0);
+  if (sec !== undefined) {
+    patch.elapsedSec = sec;
+    accepted += 1;
+  }
+  if (typeof raw.aligned === 'boolean') {
+    patch.isAligned = raw.aligned;
+    accepted += 1;
+  }
+  if (typeof raw.running === 'boolean') {
+    patch.isRunning = raw.running;
+    accepted += 1;
+  }
+  if (isPrompterMode(raw.mode)) {
+    patch.mode = raw.mode;
+    accepted += 1;
+  }
+  const decodedTracking = decodeTrackingStateCode(
+    raw.s as Parameters<typeof decodeTrackingStateCode>[0]
+  );
+  if (decodedTracking !== undefined) {
+    patch.trackingState = decodedTracking;
+    accepted += 1;
+  }
+
+  return accepted > 0 ? patch : null;
+}
+
+/**
+ * Validate and sanitize an incoming `transcript-tick` delta.
+ * Returns `null` if `liveTranscript` is not a string.
+ */
+export function sanitizeTranscriptTickPatch(
+  raw: unknown
+): Partial<Pick<RemoteSyncState, 'liveTranscript' | 'speechStatus'>> | null {
+  if (!isPlainObject(raw) || typeof raw.liveTranscript !== 'string') {
+    return null;
+  }
+  const patch: Partial<Pick<RemoteSyncState, 'liveTranscript' | 'speechStatus'>> = {
+    liveTranscript: raw.liveTranscript.slice(-MAX_TRANSCRIPT_LENGTH),
+  };
+  if (isSpeechStatus(raw.speechStatus)) {
+    patch.speechStatus = raw.speechStatus;
+  }
+  return patch;
+}
 
 export function buildCursorTickMessage(
   tick: RemoteCursorTick
@@ -230,23 +589,28 @@ export class RemoteHostSession {
 
       conn.on('data', (raw) => {
         if (this.destroyed) return;
-        const msg = raw as RemoteMessage | undefined;
-        if (!msg) return;
+        if (!isPlainObject(raw) || typeof raw.kind !== 'string') return;
 
-        if (msg.kind === 'hello') {
+        if (raw.kind === 'hello') {
           const existing = this.peers.get(conn);
           if (existing) {
             existing.protocolVersion =
-              typeof msg.protocolVersion === 'number' ? msg.protocolVersion : REMOTE_PROTOCOL_VERSION;
-            existing.supportsDelta = Boolean(msg.supportsDelta);
-            existing.role = msg.role;
+              typeof raw.protocolVersion === 'number' && Number.isFinite(raw.protocolVersion)
+                ? raw.protocolVersion
+                : REMOTE_PROTOCOL_VERSION;
+            existing.supportsDelta = Boolean(raw.supportsDelta);
+            if (raw.role === 'mirror' || raw.role === 'remote') {
+              existing.role = raw.role;
+            }
             this.pruneLegacyFallbackTimerIfUnused();
           }
           return;
         }
 
-        if (msg.kind === 'command' && msg.payload) {
-          if (msg.payload.type === 'request-state') {
+        if (raw.kind === 'command') {
+          const safeCmd = sanitizeRemoteCommand(raw.payload);
+          if (!safeCmd) return;
+          if (safeCmd.type === 'request-state') {
             const latestState = this.callbacks.getLatestState();
             const stateMsg: RemoteMessage = { kind: 'state', payload: latestState };
             this.sendTo(conn, stateMsg);
@@ -261,7 +625,7 @@ export class RemoteHostSession {
               });
             }
           } else {
-            this.callbacks.onCommand(msg.payload);
+            this.callbacks.onCommand(safeCmd);
           }
         }
       });
@@ -735,51 +1099,46 @@ export class RemoteClientSession {
 
       conn.on('data', (raw) => {
         if (this.destroyed) return;
-        const msg = raw as RemoteMessage | undefined;
-        if (!msg) return;
+        if (!isPlainObject(raw) || typeof raw.kind !== 'string') return;
 
-        if (msg.kind === 'state' && msg.payload) {
+        if (raw.kind === 'state') {
+          const sanitized = sanitizeRemoteSyncState(raw.payload);
+          if (!sanitized) return;
           if (this.initialStateFallbackTimer !== null) {
             window.clearTimeout(this.initialStateFallbackTimer);
             this.initialStateFallbackTimer = null;
           }
-          this.latestState = msg.payload;
-          this.callbacks.onState(msg.payload);
+          this.latestState = sanitized;
+          this.callbacks.onState(sanitized);
           return;
         }
 
-        if (msg.kind === 'cursor-tick') {
+        if (raw.kind === 'cursor-tick') {
           if (!this.latestState) {
             this.sendCommand({ type: 'request-state' });
             return;
           }
-          const decodedTracking = decodeTrackingStateCode(msg.s);
+          const patch = sanitizeCursorTickPatch(raw);
+          if (!patch) return;
           const merged: RemoteSyncState = {
             ...this.latestState,
-            cursor: msg.cursor,
-            scrollRatio: msg.ratio,
-            elapsedSec: msg.sec,
-            isAligned: msg.aligned,
-            isRunning: msg.running,
-            mode: msg.mode,
-            ...(decodedTracking !== undefined
-              ? { trackingState: decodedTracking }
-              : {}),
+            ...patch,
           };
           this.latestState = merged;
           this.callbacks.onState(merged);
           return;
         }
 
-        if (msg.kind === 'transcript-tick') {
+        if (raw.kind === 'transcript-tick') {
           if (!this.latestState) {
             this.sendCommand({ type: 'request-state' });
             return;
           }
+          const patch = sanitizeTranscriptTickPatch(raw);
+          if (!patch) return;
           const merged: RemoteSyncState = {
             ...this.latestState,
-            liveTranscript: msg.liveTranscript,
-            ...(msg.speechStatus !== undefined ? { speechStatus: msg.speechStatus } : {}),
+            ...patch,
           };
           this.latestState = merged;
           this.callbacks.onState(merged);
@@ -924,9 +1283,18 @@ export function receiveScriptViaP2P(
       const conn = peer.connect(transferCodeToPeerId(code), { reliable: true });
       conn.on('data', (raw) => {
         const msg = raw as { kind?: string; payload?: P2PScriptPayload } | undefined;
-        if (msg?.kind === 'script-transfer' && msg.payload && typeof msg.payload.content === 'string') {
+        if (
+          msg?.kind === 'script-transfer' &&
+          msg.payload &&
+          typeof msg.payload.content === 'string' &&
+          msg.payload.content.length <= MAX_SCRIPT_CONTENT_LENGTH
+        ) {
+          const safeTitle =
+            typeof msg.payload.title === 'string' && msg.payload.title.trim()
+              ? msg.payload.title.slice(0, MAX_SCRIPT_TITLE_LENGTH)
+              : '匯入的講稿';
           finish({
-            title: msg.payload.title || '匯入的講稿',
+            title: safeTitle,
             content: msg.payload.content,
           });
         }

@@ -10,8 +10,10 @@ export interface PrompterThemeStyle {
   readText: string;
   /** Tier 2: bright focal highlight background & text for current word/short-phrase */
   activeBg: string;
-  /** Border color for unified contiguous CJK/word focal pill */
+  /** Ring color class for non-reflowing single-token focal pill */
   activeBorder: string;
+  /** CSS color string for seamless multi-token inset ring (--fp-pill-ring) */
+  activeRingColor: string;
   /** Tier 3: subtle pre-read brightening for the next clause ("下一小節") */
   nextText: string;
   /** Soft reading band background & top/bottom border */
@@ -30,7 +32,8 @@ export const PROMPTER_THEME_STYLES: Record<PrompterTheme, PrompterThemeStyle> = 
     text: 'text-[#cbd5e1]',
     readText: 'text-slate-400/35',
     activeBg: 'bg-cyan-400/20 text-[#cffafe]',
-    activeBorder: 'border-cyan-400/45',
+    activeBorder: 'ring-cyan-400/45',
+    activeRingColor: 'rgba(34, 211, 238, 0.45)',
     nextText: 'text-[#f8fafc] [text-shadow:0_0_14px_rgba(255,255,255,0.12)]',
     readingBand: 'bg-cyan-400/[0.08] border-cyan-400/30',
     chevron: 'text-cyan-400/75',
@@ -42,7 +45,8 @@ export const PROMPTER_THEME_STYLES: Record<PrompterTheme, PrompterThemeStyle> = 
     text: 'text-slate-300',
     readText: 'text-neutral-500/40',
     activeBg: 'bg-emerald-400/20 text-[#d1fae5]',
-    activeBorder: 'border-emerald-400/50',
+    activeBorder: 'ring-emerald-400/50',
+    activeRingColor: 'rgba(52, 211, 153, 0.5)',
     nextText: 'text-white [text-shadow:0_0_14px_rgba(255,255,255,0.14)]',
     readingBand: 'bg-emerald-400/[0.08] border-emerald-400/30',
     chevron: 'text-emerald-400/75',
@@ -54,13 +58,31 @@ export const PROMPTER_THEME_STYLES: Record<PrompterTheme, PrompterThemeStyle> = 
     text: 'text-[#fde68a]',
     readText: 'text-amber-600/40',
     activeBg: 'bg-yellow-400/25 text-white',
-    activeBorder: 'border-yellow-400/55',
+    activeBorder: 'ring-yellow-400/55',
+    activeRingColor: 'rgba(250, 204, 21, 0.55)',
     nextText: 'text-[#fef9c3] [text-shadow:0_0_14px_rgba(254,249,195,0.16)]',
     readingBand: 'bg-yellow-400/[0.09] border-yellow-400/35',
     chevron: 'text-yellow-400/80',
     trackingColorHex: '#facc15',
     presetActiveBtn: 'bg-yellow-400 text-slate-950 shadow-xs',
   },
+};
+
+export function getPrompterThemeStyle(theme?: unknown): PrompterThemeStyle {
+  if (
+    typeof theme === 'string' &&
+    Object.prototype.hasOwnProperty.call(PROMPTER_THEME_STYLES, theme)
+  ) {
+    return PROMPTER_THEME_STYLES[theme as PrompterTheme];
+  }
+  return PROMPTER_THEME_STYLES.obsidian;
+}
+
+const TRACKING_STATE_SR_LABELS: Record<TrackingState, string> = {
+  tracking: '語音跟隨中',
+  waiting: '等待語音',
+  catching: '追趕重對齊',
+  reconnecting: '語音重連中',
 };
 
 export interface EyeLineReadingBandProps {
@@ -84,7 +106,7 @@ export const EyeLineReadingBand: React.FC<EyeLineReadingBandProps> = React.memo(
     trackingState,
     themeKey,
   }) => {
-    const theme = PROMPTER_THEME_STYLES[themeKey];
+    const theme = getPrompterThemeStyle(themeKey);
     const bandHeightPx = Math.round(
       Math.max(48, Math.min(220, lineHeightPx * 1.18))
     );
@@ -114,6 +136,9 @@ export const EyeLineReadingBand: React.FC<EyeLineReadingBandProps> = React.memo(
       dotAnimClass = 'fp-dot-reconnecting';
     }
 
+    const srLabel =
+      TRACKING_STATE_SR_LABELS[trackingState] ?? TRACKING_STATE_SR_LABELS.waiting;
+
     return (
       <div
         className="pointer-events-none absolute inset-x-0 z-10 flex items-center"
@@ -130,27 +155,30 @@ export const EyeLineReadingBand: React.FC<EyeLineReadingBandProps> = React.memo(
               style={{ height: `${bandHeightPx}px` }}
             />
             <div className={`absolute left-1.5 flex items-center ${theme.chevron}`}>
-              <ChevronRight className="h-5 w-5" strokeWidth={2.5} />
+              <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5" strokeWidth={2.5} />
             </div>
             <div
               className={`absolute right-1.5 flex rotate-180 items-center ${theme.chevron}`}
             >
-              <ChevronRight className="h-5 w-5" strokeWidth={2.5} />
+              <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5" strokeWidth={2.5} />
             </div>
           </>
         )}
 
-        {/* Pure dot 4-state minimal indicator (zero text to avoid mirror distraction; always visible in normal, cleanMode & MirrorDisplayView) */}
+        {/* Pure dot 4-state minimal indicator (zero visible text to avoid mirror distraction; always visible in normal, cleanMode & MirrorDisplayView) */}
         <span
           data-testid="tracking-status-dot"
           data-tracking-state={trackingState}
           aria-hidden="true"
-          className={`absolute left-5 h-2.5 w-2.5 rounded-full transition-[background-color,box-shadow] duration-200 sm:left-7 ${dotAnimClass}`}
+          className={`absolute left-7 h-2.5 w-2.5 rounded-full transition-[background-color,box-shadow] duration-200 sm:left-8 ${dotAnimClass}`}
           style={{
             backgroundColor: dotColor,
             boxShadow: dotShadow,
           }}
         />
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {srLabel}
+        </span>
       </div>
     );
   }

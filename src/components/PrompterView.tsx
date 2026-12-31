@@ -66,7 +66,7 @@ import {
   type AudioInputDevice,
 } from '../services/audioMonitor';
 import { ScreenWakeLock } from '../services/wakeLock';
-import { RemoteHostSession } from '../services/remoteSync';
+import { RemoteHostSession, sanitizeRemoteCommand } from '../services/remoteSync';
 import {
   createScrollTelemetryTracker,
   isTelemetryEnabled,
@@ -88,12 +88,48 @@ import { RemotePairingModal } from './RemotePairingModal';
 import { PrompterScriptContent } from './PrompterScriptContent';
 import {
   EyeLineReadingBand,
-  PROMPTER_THEME_STYLES,
+  getPrompterThemeStyle,
   isStageBlankMarginTarget,
 } from './PrompterStageChrome';
 
 interface PrompterViewProps {
   onExit: () => void;
+}
+
+/**
+ * Derive stable solid finalized subtitle + italic interim subtitle from a dual-track
+ * `SpeechResultEvent`. Both WebSpeechProvider and DeepgramSpeechProvider send
+ * `finalTranscript: ''` on interim-only updates while keeping finalized context inside
+ * `combinedTranscript`; this helper prevents `transcript-final` from flashing empty.
+ */
+export function resolveDisplayTranscriptParts(
+  event: SpeechResultEvent,
+  prevFinal: string
+): { finalText: string; interimText: string } {
+  const interimText = (event.interimTranscript ?? '').trim();
+  const explicitFinal = (event.finalTranscript ?? '').trim();
+  if (explicitFinal) {
+    return { finalText: explicitFinal, interimText };
+  }
+
+  const combined = (event.combinedTranscript ?? '').trim();
+  if (combined && interimText) {
+    if (combined === interimText) {
+      return { finalText: prevFinal, interimText };
+    }
+    if (combined.endsWith(interimText)) {
+      const prefix = combined
+        .slice(0, combined.length - interimText.length)
+        .trim();
+      if (prefix) {
+        return { finalText: prefix, interimText };
+      }
+    }
+  } else if (combined && !interimText) {
+    return { finalText: combined, interimText: '' };
+  }
+
+  return { finalText: prevFinal, interimText };
 }
 
 function formatClock(totalSeconds: number): string {
@@ -568,8 +604,10 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
       setLiveTranscript(spokenText);
       if (speechEvent) {
-        setLiveFinalTranscript(speechEvent.finalTranscript);
-        setLiveInterimTranscript(speechEvent.interimTranscript);
+        setLiveFinalTranscript((prev) =>
+          resolveDisplayTranscriptParts(speechEvent, prev).finalText
+        );
+        setLiveInterimTranscript((speechEvent.interimTranscript ?? '').trim());
       } else {
         setLiveFinalTranscript(spokenText);
         setLiveInterimTranscript('');
@@ -1192,7 +1230,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   }, []);
 
   const handleRemoteCommandRef = useRef<(cmd: RemoteCommand) => void>(() => {});
-  handleRemoteCommandRef.current = (cmd: RemoteCommand) => {
+  handleRemoteCommandRef.current = (rawCmd: RemoteCommand) => {
+    const cmd = sanitizeRemoteCommand(rawCmd);
+    if (!cmd) return;
     switch (cmd.type) {
       case 'toggle-play':
         togglePlayPause();
@@ -1874,7 +1914,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     };
   }, [updateSettings]);
 
-  const theme = PROMPTER_THEME_STYLES[settings.theme];
+  const theme = getPrompterThemeStyle(settings.theme);
   const progressPct =
     parsed.speakableCount > 0
       ? Math.min(100, Math.round((cursor / parsed.speakableCount) * 100))
@@ -2004,35 +2044,37 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               })}
             </div>
 
-            {/* Compact 3-way Follow Preset Quick Capsule (柔和 / 標準 / 靈敏) */}
-            <div
-              data-testid="follow-preset-capsule"
-              data-follow-preset={settings.followPreset}
-              role="group"
-              aria-label="跟隨節奏"
-              className="inline-flex items-center gap-0.5 rounded-full border border-white/15 bg-black/45 p-0.5"
-            >
-              {FOLLOW_PRESET_ORDER.map((presetId) => {
-                const cfg = FOLLOW_PRESETS[presetId];
-                const active = settings.followPreset === presetId;
-                return (
-                  <button
-                    key={presetId}
-                    type="button"
-                    data-testid={`follow-preset-${presetId}`}
-                    onClick={() => updateSettings({ followPreset: presetId })}
-                    title={`${cfg.label}：${cfg.description}（前瞻 ${cfg.scrollLeadLines} 行）`}
-                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                      active
-                        ? theme.presetActiveBtn
-                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    {cfg.label}
-                  </button>
-                );
-              })}
-            </div>
+            {/* Compact 3-way Follow Preset Quick Capsule (柔和 / 標準 / 靈敏) — voice mode only */}
+            {mode === 'voice' && (
+              <div
+                data-testid="follow-preset-capsule"
+                data-follow-preset={settings.followPreset}
+                role="group"
+                aria-label="跟隨節奏"
+                className="inline-flex items-center gap-0.5 rounded-full border border-white/15 bg-black/45 p-0.5"
+              >
+                {FOLLOW_PRESET_ORDER.map((presetId) => {
+                  const cfg = FOLLOW_PRESETS[presetId];
+                  const active = settings.followPreset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      data-testid={`follow-preset-${presetId}`}
+                      onClick={() => updateSettings({ followPreset: presetId })}
+                      title={`${cfg.label}：${cfg.description}（前瞻 ${cfg.scrollLeadLines} 行）`}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                        active
+                          ? theme.presetActiveBtn
+                          : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      {cfg.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Visual Auto-scroll speed − / + quick adjuster in auto mode */}
             {mode === 'auto' && (
@@ -2046,7 +2088,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                     })
                   }
                   title="減慢捲動速度 (↑)"
-                  className="rounded-l-xl p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
+                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-l-xl p-2 text-slate-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
                 >
                   <Minus className="h-3.5 w-3.5" />
                 </button>
@@ -2062,7 +2104,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                     })
                   }
                   title="加快捲動速度 (↓)"
-                  className="rounded-r-xl p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
+                  className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-r-xl p-2 text-slate-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
@@ -2361,7 +2403,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           <div
             data-testid="miss-streak-hint"
             data-miss-streak={missStreak}
-            className="pointer-events-none absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-amber-400/45 bg-amber-950/80 px-3.5 py-1 text-[11px] font-semibold whitespace-nowrap text-amber-100 shadow-lg backdrop-blur-md"
+            className={`pointer-events-none absolute left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-amber-400/45 bg-amber-950/80 px-3.5 py-1 text-[11px] font-semibold whitespace-nowrap text-amber-100 shadow-lg backdrop-blur-md ${
+              cleanMode ? 'top-16 sm:top-3' : 'top-3'
+            }`}
           >
             <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
             <span>暫未對齊，可輕點文字跳轉</span>
@@ -2374,7 +2418,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             type="button"
             data-testid="return-to-cursor-btn"
             onClick={handleReturnToCursor}
-            className="absolute right-4 bottom-4 z-30 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-cyan-400/55 bg-slate-950/90 px-3.5 py-1.5 text-xs font-bold text-cyan-100 shadow-[0_4px_14px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-900 active:scale-95 cursor-pointer"
+            className="absolute right-4 bottom-4 z-30 inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-cyan-400/55 bg-slate-950/90 px-3.5 py-1.5 text-xs font-bold text-cyan-100 shadow-[0_4px_14px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-900 active:scale-95 cursor-pointer"
           >
             <CornerUpLeft className="h-3.5 w-3.5 text-cyan-300" />
             <span>回到目前辨識點</span>

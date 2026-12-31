@@ -4,6 +4,7 @@ import type {
   DeviceLayoutProfile,
   DeviceProfileKey,
   PrompterSettings,
+  PrompterTheme,
   ScriptDocument,
 } from '../types/teleprompter';
 import { SAMPLE_SCRIPTS } from '../data/sampleScripts';
@@ -77,6 +78,10 @@ interface TeleprompterState {
 
 function generateId(): string {
   return `script-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function isValidTheme(value: unknown): value is PrompterTheme {
+  return value === 'obsidian' || value === 'pure-black' || value === 'contrast-yellow';
 }
 
 const initialProfile = detectDeviceProfile();
@@ -240,6 +245,9 @@ export const useTeleprompterStore = create<TeleprompterState>()(
         const mergedSettings: PrompterSettings = {
           ...baseDefaults,
           ...persistedSettings,
+          theme: isValidTheme(persistedSettings.theme)
+            ? persistedSettings.theme
+            : baseDefaults.theme,
           followPreset: isFollowPreset(persistedSettings.followPreset)
             ? persistedSettings.followPreset
             : baseDefaults.followPreset,
