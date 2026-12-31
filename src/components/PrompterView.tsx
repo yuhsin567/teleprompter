@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Bookmark,
-  ChevronRight,
-  Eye,
+  CornerUpLeft,
   EyeOff,
   FlipHorizontal2,
   Gauge,
@@ -20,7 +20,7 @@ import {
   Settings,
   Smartphone,
   Terminal,
-  AlertTriangle,
+  X,
 } from 'lucide-react';
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
 import { parseScript } from '../engine/tokenizer';
@@ -33,9 +33,15 @@ import {
   resetDualTrackTranscriptState,
 } from '../engine/aligner';
 import {
+  FOLLOW_PRESETS,
+  FOLLOW_PRESET_ORDER,
+  getFollowPresetConfig,
+  getFollowPresetDampingConfig,
+} from '../engine/followPresets';
+import { deriveTrackingState } from '../engine/trackingState';
+import {
   buildLineLayoutCache,
   createEmptyLineLayoutCache,
-  findNearestTokenAtY,
   getRelativeOffsetTop,
   type LineLayoutCache,
 } from '../engine/lineLayoutCache';
@@ -66,7 +72,12 @@ import {
   isTelemetryEnabled,
   recordTelemetry,
 } from '../utils/telemetry';
-import type { PrompterMode, SpeechResultEvent, SpeechStatus } from '../types/teleprompter';
+import type {
+  PrompterMode,
+  SpeechResultEvent,
+  SpeechStatus,
+  TrackingState,
+} from '../types/teleprompter';
 import type {
   RemoteCommand,
   RemoteConnectionStatus,
@@ -75,31 +86,15 @@ import type {
 import { SettingsDrawer } from './SettingsDrawer';
 import { RemotePairingModal } from './RemotePairingModal';
 import { PrompterScriptContent } from './PrompterScriptContent';
+import {
+  EyeLineReadingBand,
+  PROMPTER_THEME_STYLES,
+  isStageBlankMarginTarget,
+} from './PrompterStageChrome';
 
 interface PrompterViewProps {
   onExit: () => void;
 }
-
-const THEME_STYLES = {
-  obsidian: {
-    bg: 'bg-[#080a0f]',
-    text: 'text-slate-100',
-    readText: 'text-slate-500/45',
-    activeBg: 'bg-cyan-400/20 text-cyan-200 ring-1 ring-cyan-400/40',
-  },
-  'pure-black': {
-    bg: 'bg-black',
-    text: 'text-[#f3f4f6]',
-    readText: 'text-neutral-600/50',
-    activeBg: 'bg-emerald-400/20 text-emerald-200 ring-1 ring-emerald-400/40',
-  },
-  'contrast-yellow': {
-    bg: 'bg-black',
-    text: 'text-amber-300',
-    readText: 'text-amber-900/60',
-    activeBg: 'bg-amber-300/25 text-white ring-1 ring-amber-300/60',
-  },
-} as const;
 
 function formatClock(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
@@ -145,7 +140,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const [speechStatus, setSpeechStatus] = useState<SpeechStatus>('idle');
   const [statusMessage, setStatusMessage] = useState('');
   const [liveTranscript, setLiveTranscript] = useState('');
+  const [liveFinalTranscript, setLiveFinalTranscript] = useState('');
+  const [liveInterimTranscript, setLiveInterimTranscript] = useState('');
   const [isAligned, setIsAligned] = useState(false);
+  const [trackingState, setTrackingState] = useState<TrackingState>('waiting');
+  const [missStreak, setMissStreak] = useState(0);
+  const [isManualDetached, setIsManualDetached] = useState(false);
+  const [appleSpeechPulsing, setAppleSpeechPulsing] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -174,6 +175,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const cursorRef = useRef(0);
   const consecutiveMissesRef = useRef(0);
   const manualScrollUntilRef = useRef(0);
+  const manualDetachedRef = useRef(false);
   const wheelSyncTimerRef = useRef<number | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
   const speechProviderRef = useRef<SpeechProvider | null>(null);
@@ -184,6 +186,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const hasObservedMicSignalRef = useRef(false);
   const lastVoicePeakTsRef = useRef(0);
   const suppressedSpeechCountRef = useRef(0);
+  const isNoiseGateSuppressedRef = useRef(false);
+  const lastSpeechActivityTsRef = useRef(0);
+  const scrollDiffPxRef = useRef(0);
+  const jumpCatchUpUntilRef = useRef(0);
+  const trackingStateRef = useRef<TrackingState>('waiting');
   const micLevelRef = useRef(0);
   const vuBarRefs = useRef<Array<HTMLDivElement | null>>([]);
   const scrollStateRef = useRef(createScrollControllerState(0));
@@ -195,7 +202,10 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const lastProgrammaticScrollTopRef = useRef(0);
   const isTouchScrollingRef = useRef(false);
   const touchStartYRef = useRef<number | null>(null);
+  const touchStartXRef = useRef<number | null>(null);
   const touchMovedRef = useRef(false);
+  const lastEdgeToggleTsRef = useRef(0);
+  const lastBlankTapRef = useRef<{ ts: number; x: number; y: number } | null>(null);
   const explicitVoiceScrollRef = useRef(false);
   const speechPulseTimerRef = useRef<number | null>(null);
   const paceSamplesRef = useRef<Array<{ ts: number; cursor: number }>>([]);
@@ -235,6 +245,65 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   const countdownRef = useRef<number | null>(countdownRemaining);
   countdownRef.current = countdownRemaining;
 
+  const useExclusiveAppleSpeechUI =
+    isAppleMobileBrowser() && settings.speechEngine === 'browser';
+
+  const setMissStreakSynced = useCallback((nextMisses: number) => {
+    consecutiveMissesRef.current = nextMisses;
+    setMissStreak((prev) => (prev === nextMisses ? prev : nextMisses));
+  }, []);
+
+  const setManualDetachedSynced = useCallback((detached: boolean) => {
+    manualDetachedRef.current = detached;
+    setIsManualDetached((prev) => (prev === detached ? prev : detached));
+  }, []);
+
+  const clearLiveTranscriptState = useCallback(() => {
+    setLiveTranscript('');
+    setLiveFinalTranscript('');
+    setLiveInterimTranscript('');
+  }, []);
+
+  // Derive discrete 4-state indicator and only trigger React state update when transitioning
+  const syncTrackingState = useCallback((now = performance.now()) => {
+    const s = settingsRef.current;
+    const presetCfg = getFollowPresetConfig(s.followPreset);
+    const linePx = s.fontSize * s.lineHeight;
+    const silenceMs =
+      isRunningRef.current && lastSpeechActivityTsRef.current > 0
+        ? Math.max(0, now - lastSpeechActivityTsRef.current)
+        : 0;
+
+    const next = deriveTrackingState({
+      mode: modeRef.current,
+      isRunning: isRunningRef.current,
+      speechStatus: speechStatusRef.current,
+      isCountingDown: countdownRef.current !== null,
+      silenceElapsedMs: silenceMs,
+      waitingAfterMs: presetCfg.waitingAfterMs,
+      isNoiseGateSuppressed: isNoiseGateSuppressedRef.current,
+      scrollDiffPx: scrollDiffPxRef.current,
+      lineHeightPx: linePx,
+      isJumpCatchingUp: now < jumpCatchUpUntilRef.current,
+    });
+
+    if (next !== trackingStateRef.current) {
+      trackingStateRef.current = next;
+      setTrackingState(next);
+    }
+  }, []);
+
+  useEffect(() => {
+    syncTrackingState();
+  }, [
+    mode,
+    isRunning,
+    speechStatus,
+    countdownRemaining,
+    settings.followPreset,
+    syncTrackingState,
+  ]);
+
   const refreshDevices = useCallback(async () => {
     const devices = await listAudioInputDevices();
     setAudioDevices(devices);
@@ -257,10 +326,10 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
   // Keep VU bar DOM styles synced when footer mounts/unmounts (cleanMode) or mode switches
   useEffect(() => {
-    if (!cleanMode && mode === 'voice') {
+    if (!cleanMode && mode === 'voice' && !useExclusiveAppleSpeechUI) {
       updateVuMeterDom(micLevelRef.current);
     }
-  }, [cleanMode, mode, updateVuMeterDom]);
+  }, [cleanMode, mode, useExclusiveAppleSpeechUI, updateVuMeterDom]);
 
   // Initialize audio monitor & Screen Wake Lock
   useEffect(() => {
@@ -316,11 +385,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     speechProviderRef.current = provider;
 
     if (settings.speechEngine === 'browser' && !provider.isSupported()) {
+      speechStatusRef.current = 'unsupported';
       setSpeechStatus('unsupported');
       setStatusMessage(
         '此瀏覽器不支援原生語音辨識，建議使用 Chrome / Edge，或於設定切至「Deepgram 雲端」／「定速捲動」。'
       );
     } else {
+      speechStatusRef.current = 'idle';
       setSpeechStatus('idle');
       setStatusMessage('');
     }
@@ -328,10 +399,18 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     if (isRunningRef.current && modeRef.current === 'voice') {
       audioMonitorRef.current?.stop();
       updateVuMeterDom(0);
+      setAppleSpeechPulsing(false);
       isRunningRef.current = false;
       setIsRunning(false);
     }
-  }, [settings.speechEngine, settings.deepgramApiKey, settings.selectedMicId, updateVuMeterDom]);
+    syncTrackingState();
+  }, [
+    settings.speechEngine,
+    settings.deepgramApiKey,
+    settings.selectedMicId,
+    updateVuMeterDom,
+    syncTrackingState,
+  ]);
 
   // Keep speech provider language synced
   useEffect(() => {
@@ -381,7 +460,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
   useEffect(() => {
     resetMonotonicFloor(scrollStateRef.current, 0);
     allowBackwardScrollRef.current = true;
-  }, [settings.scrollLeadLines]);
+  }, [settings.scrollLeadLines, settings.followPreset]);
 
   useEffect(() => {
     const container = scrollRef.current;
@@ -416,7 +495,50 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     };
   }, [parsed, rebuildLineCache]);
 
-  // Core voice alignment handler (shared by Web Speech API & Simulator)
+  const computeDesiredVoiceScrollNow = useCallback((): number | null => {
+    const container = scrollRef.current;
+    const tokens = parsedRef.current.speakableTokens;
+    if (!container || tokens.length === 0) return null;
+
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    const guidePx =
+      container.clientHeight * (settingsRef.current.guideLinePosition / 100);
+    const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
+
+    if (lineCacheRef.current.lines.length === 0 && segRefs.current.size > 0) {
+      lineCacheRef.current = buildLineLayoutCache(
+        tokens,
+        segRefs.current,
+        container,
+        linePx
+      );
+    }
+
+    const cached = computeDesiredScrollFromCache({
+      cache: lineCacheRef.current,
+      cursor: cursorRef.current,
+      guideLinePx: guidePx,
+      lineHeightPx: linePx,
+      scrollLeadLines: settingsRef.current.scrollLeadLines,
+      maxScrollTop: maxScroll,
+    });
+    if (cached !== null) return cached;
+
+    const targetIdx = Math.min(cursorRef.current, tokens.length - 1);
+    const segId = tokens[targetIdx]?.segmentId;
+    const el = segId ? segRefs.current.get(segId) : undefined;
+    if (!el) return null;
+    return computeDesiredScrollTarget({
+      elementTop: getRelativeOffsetTop(el, container),
+      elementHeight: el.offsetHeight,
+      guideLinePx: guidePx,
+      lineHeightPx: linePx,
+      scrollLeadLines: settingsRef.current.scrollLeadLines,
+      maxScrollTop: maxScroll,
+    });
+  }, []);
+
+  // Core voice alignment handler (shared by Web Speech API, Deepgram & Simulator)
   const processSpokenText = useCallback(
     (
       spokenText: string,
@@ -424,8 +546,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       source: 'asr' | 'simulator' = 'asr',
       speechEvent?: SpeechResultEvent
     ) => {
+      const nowEntry = receivedAt ?? performance.now();
+      lastSpeechActivityTsRef.current = nowEntry;
+      isNoiseGateSuppressedRef.current = false;
+
       const telemetryOn = isTelemetryEnabled();
-      const tResult = telemetryOn ? (receivedAt ?? performance.now()) : 0;
+      const tResult = telemetryOn ? nowEntry : 0;
       if (telemetryOn) {
         recordTelemetry({
           type: 'speech_result',
@@ -441,6 +567,14 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       }
 
       setLiveTranscript(spokenText);
+      if (speechEvent) {
+        setLiveFinalTranscript(speechEvent.finalTranscript);
+        setLiveInterimTranscript(speechEvent.interimTranscript);
+      } else {
+        setLiveFinalTranscript(spokenText);
+        setLiveInterimTranscript('');
+      }
+
       const prevCursor = cursorRef.current;
       const extraLookahead = computeExtraLookahead(consecutiveMissesRef.current);
       const result = speechEvent
@@ -463,11 +597,12 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           );
 
       const hasCursorMoved = result.matched && result.newCursor !== prevCursor;
-      consecutiveMissesRef.current = nextConsecutiveMisses(
+      const nextMisses = nextConsecutiveMisses(
         consecutiveMissesRef.current,
         prevCursor,
         result
       );
+      setMissStreakSynced(nextMisses);
 
       if (hasCursorMoved) {
         if (result.newCursor < prevCursor) {
@@ -475,10 +610,15 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           resetMonotonicFloor(scrollStateRef.current, 0);
           allowBackwardScrollRef.current = true;
         }
+        if (Math.abs(result.newCursor - prevCursor) >= 8) {
+          jumpCatchUpUntilRef.current = performance.now() + 750;
+        }
         cursorRef.current = result.newCursor;
         setCursor(result.newCursor);
         setIsAligned(true);
-        explicitVoiceScrollRef.current = true;
+        if (!manualDetachedRef.current) {
+          explicitVoiceScrollRef.current = true;
+        }
 
         // Update live speaking pace (rolling 14-second window)
         const now = performance.now();
@@ -533,25 +673,32 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           });
         }
       }
+
+      syncTrackingState();
     },
-    [parsed.speakableTokens]
+    [parsed.speakableTokens, setMissStreakSynced, syncTrackingState]
   );
 
-  // Start / Stop voice & audio monitoring
+  // Start / Stop voice & audio monitoring (preserving all 7 v8 iPad audio guardrails)
   const startVoiceTracking = useCallback(async () => {
     const speech = speechProviderRef.current;
     const audio = audioMonitorRef.current;
     if (!speech || !audio) return;
 
+    const nowStart = performance.now();
     setStatusMessage('');
     isRunningRef.current = true;
     setIsRunning(true);
-    paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
+    setMissStreakSynced(0);
+    paceSamplesRef.current = [{ ts: nowStart, cursor: cursorRef.current }];
     setLiveWpm(null);
     hasObservedMicSignalRef.current = false;
-    lastVoicePeakTsRef.current = performance.now();
+    lastVoicePeakTsRef.current = nowStart;
+    lastSpeechActivityTsRef.current = nowStart;
     suppressedSpeechCountRef.current = 0;
+    isNoiseGateSuppressedRef.current = false;
     resetDualTrackTranscriptState(dualTrackStateRef.current);
+    syncTrackingState(nowStart);
 
     const useExclusiveAppleSpeech =
       isAppleMobileBrowser() && settingsRef.current.speechEngine === 'browser';
@@ -561,17 +708,18 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         // Ignore results while 3-2-1 countdown is still active
         if (countdownRef.current !== null) return;
         if (modeRef.current === 'voice' && isRunningRef.current) {
-          const tResult = isTelemetryEnabled() ? performance.now() : undefined;
-          // On iOS/iPadOS where we avoid dual getUserMedia lockups, gently animate VU bars on speech activity
+          const tNow = performance.now();
+          const tResult = isTelemetryEnabled() ? tNow : undefined;
+
+          // Honest single-dot recognition feedback pulse on iPadOS/iOS Safari (no fake 10-bar VU!)
           if (useExclusiveAppleSpeech) {
-            updateVuMeterDom(0.68);
+            setAppleSpeechPulsing(true);
             if (speechPulseTimerRef.current !== null) {
               window.clearTimeout(speechPulseTimerRef.current);
             }
-            speechPulseTimerRef.current = window.setTimeout(
-              () => updateVuMeterDom(0.12),
-              280
-            );
+            speechPulseTimerRef.current = window.setTimeout(() => {
+              setAppleSpeechPulsing(false);
+            }, 300);
           }
 
           // Ambient noise gate: ONLY suppress if explicitly enabled (> 0), mic monitor matches speech input,
@@ -586,23 +734,28 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             gate > 0 &&
             micActiveRef.current &&
             hasObservedMicSignalRef.current &&
-            performance.now() - lastVoicePeakTsRef.current > 1400
+            tNow - lastVoicePeakTsRef.current > 1400
           ) {
             const hasStrongFinal =
               evt.isFinal && evt.finalTranscript.trim().length >= 2;
             if (!hasStrongFinal && suppressedSpeechCountRef.current < 2) {
               suppressedSpeechCountRef.current += 1;
+              isNoiseGateSuppressedRef.current = true;
+              syncTrackingState(tNow);
               return;
             }
             // Safeguard: continuous ASR results or finalized speech bypasses prolonged gate lock
             suppressedSpeechCountRef.current = 0;
+            isNoiseGateSuppressedRef.current = false;
           } else {
             suppressedSpeechCountRef.current = 0;
+            isNoiseGateSuppressedRef.current = false;
           }
-          processSpokenText(evt.combinedTranscript, tResult, 'asr', evt);
+          processSpokenText(evt.combinedTranscript, tResult ?? tNow, 'asr', evt);
         }
       },
       onStatusChange: (status, message) => {
+        speechStatusRef.current = status;
         setSpeechStatus(status);
         setStatusMessage(message ?? '');
         if (status === 'error' || status === 'unsupported') {
@@ -611,7 +764,9 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           micActiveRef.current = false;
           audio.stop();
           updateVuMeterDom(0);
+          setAppleSpeechPulsing(false);
         }
+        syncTrackingState();
       },
     });
 
@@ -619,7 +774,6 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     // that conflicts with iOS AVAudioSession on repeated start/stop toggles.
     if (useExclusiveAppleSpeech) {
       micActiveRef.current = false;
-      updateVuMeterDom(0.12);
       return;
     }
 
@@ -632,6 +786,10 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         if (level >= settingsRef.current.micNoiseGate) {
           lastVoicePeakTsRef.current = performance.now();
           suppressedSpeechCountRef.current = 0;
+          if (isNoiseGateSuppressedRef.current) {
+            isNoiseGateSuppressedRef.current = false;
+            syncTrackingState();
+          }
         }
       },
       settingsRef.current.selectedMicId || undefined
@@ -640,7 +798,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     if (ok) {
       refreshDevices();
     }
-  }, [processSpokenText, refreshDevices, updateVuMeterDom]);
+  }, [
+    processSpokenText,
+    refreshDevices,
+    setMissStreakSynced,
+    syncTrackingState,
+    updateVuMeterDom,
+  ]);
 
   const stopVoiceTracking = useCallback(() => {
     speechProviderRef.current?.stop();
@@ -648,15 +812,22 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     micActiveRef.current = false;
     hasObservedMicSignalRef.current = false;
     suppressedSpeechCountRef.current = 0;
+    isNoiseGateSuppressedRef.current = false;
+    scrollDiffPxRef.current = 0;
+    jumpCatchUpUntilRef.current = 0;
     updateVuMeterDom(0);
+    setAppleSpeechPulsing(false);
     isRunningRef.current = false;
     setIsRunning(false);
+    speechStatusRef.current = 'idle';
     setSpeechStatus('idle');
     setStatusMessage('');
+    setMissStreakSynced(0);
     paceSamplesRef.current = [];
     setLiveWpm(null);
     resetDualTrackTranscriptState(dualTrackStateRef.current);
-  }, [updateVuMeterDom]);
+    syncTrackingState();
+  }, [setMissStreakSynced, syncTrackingState, updateVuMeterDom]);
 
   const cancelCountdown = useCallback(() => {
     if (countdownTimerRef.current !== null) {
@@ -669,20 +840,24 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
   const startPlaybackImmediately = useCallback(() => {
     cancelCountdown();
+    const now = performance.now();
+    lastSpeechActivityTsRef.current = now;
     if (modeRef.current === 'voice') {
       if (isRunningRef.current) {
         // Already primed during countdown on iOS/iPadOS — just flush pre-countdown buffer
         speechProviderRef.current?.clearBufferOnly?.();
         resetDualTrackTranscriptState(dualTrackStateRef.current);
-        paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
+        paceSamplesRef.current = [{ ts: now, cursor: cursorRef.current }];
+        syncTrackingState(now);
       } else {
         void startVoiceTracking();
       }
     } else if (modeRef.current === 'auto') {
       isRunningRef.current = true;
       setIsRunning(true);
+      syncTrackingState(now);
     }
-  }, [cancelCountdown, startVoiceTracking]);
+  }, [cancelCountdown, startVoiceTracking, syncTrackingState]);
 
   const startWithOptionalCountdown = useCallback(() => {
     const secs = settingsRef.current.countdownSeconds;
@@ -729,11 +904,17 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       if (isRunningRef.current) {
         isRunningRef.current = false;
         setIsRunning(false);
+        syncTrackingState();
       } else {
         startWithOptionalCountdown();
       }
     }
-  }, [startPlaybackImmediately, startWithOptionalCountdown, stopVoiceTracking]);
+  }, [
+    startPlaybackImmediately,
+    startWithOptionalCountdown,
+    stopVoiceTracking,
+    syncTrackingState,
+  ]);
 
   const handleModeChange = useCallback(
     (nextMode: PrompterMode) => {
@@ -744,6 +925,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         wheelSyncTimerRef.current = null;
       }
       manualScrollPendingRef.current = false;
+      setManualDetachedSynced(false);
       // Stop active voice session when leaving voice mode
       if (modeRef.current === 'voice' && isRunningRef.current) {
         stopVoiceTracking();
@@ -753,10 +935,44 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       }
       resetMonotonicFloor(scrollStateRef.current, 0);
       allowBackwardScrollRef.current = true;
+      modeRef.current = nextMode;
       setMode(nextMode);
+      syncTrackingState();
     },
-    [cancelCountdown, stopVoiceTracking]
+    [cancelCountdown, setManualDetachedSynced, stopVoiceTracking, syncTrackingState]
   );
+
+  // Immediately clear manual scroll override, reset monotonic floor, mark programmatic scroll, and glide back to cursor
+  const handleReturnToCursor = useCallback(() => {
+    if (wheelSyncTimerRef.current !== null) {
+      window.clearTimeout(wheelSyncTimerRef.current);
+      wheelSyncTimerRef.current = null;
+    }
+    setManualDetachedSynced(false);
+    manualScrollPendingRef.current = false;
+    isTouchScrollingRef.current = false;
+    manualScrollUntilRef.current = 0;
+    explicitVoiceScrollRef.current = true;
+    allowBackwardScrollRef.current = true;
+    resetMonotonicFloor(scrollStateRef.current, 0);
+
+    if (scrollRef.current) {
+      const currentTop = scrollRef.current.scrollTop;
+      syncVirtualScrollTop(scrollStateRef.current, currentTop);
+      resetMonotonicFloor(scrollStateRef.current, 0);
+      const guard = {
+        programmaticScrollTs: programmaticScrollTsRef.current,
+        lastProgrammaticScrollTop: lastProgrammaticScrollTopRef.current,
+        manualScrollPending: manualScrollPendingRef.current,
+        isTouchScrolling: isTouchScrollingRef.current,
+      };
+      markProgrammaticScroll(guard, currentTop, performance.now());
+      programmaticScrollTsRef.current = guard.programmaticScrollTs;
+      lastProgrammaticScrollTopRef.current = guard.lastProgrammaticScrollTop;
+      manualScrollPendingRef.current = guard.manualScrollPending;
+      isTouchScrollingRef.current = guard.isTouchScrolling;
+    }
+  }, [setManualDetachedSynced]);
 
   const jumpToToken = useCallback(
     (tokenIndex: number) => {
@@ -764,12 +980,16 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         window.clearTimeout(wheelSyncTimerRef.current);
         wheelSyncTimerRef.current = null;
       }
+      setManualDetachedSynced(false);
       manualScrollPendingRef.current = false;
       isTouchScrollingRef.current = false;
       const clamped = Math.max(0, Math.min(parsed.speakableTokens.length, tokenIndex));
+      if (Math.abs(clamped - cursorRef.current) >= 8 && isRunningRef.current) {
+        jumpCatchUpUntilRef.current = performance.now() + 750;
+      }
       cursorRef.current = clamped;
       setCursor(clamped);
-      consecutiveMissesRef.current = 0;
+      setMissStreakSynced(0);
       manualScrollUntilRef.current = 0;
       explicitVoiceScrollRef.current = true;
       allowBackwardScrollRef.current = true;
@@ -791,11 +1011,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       } else {
         resetMonotonicFloor(scrollStateRef.current, 0);
       }
-      setLiveTranscript('');
+      clearLiveTranscriptState();
       setIsAligned(false);
       setSimInput('');
+      lastSpeechActivityTsRef.current = performance.now();
       paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
       setLiveWpm(null);
+      syncTrackingState();
 
       // Flush stale ASR transcript buffer & restart recognizer cleanly so
       // clicking backwards/forwards immediately resumes voice following here.
@@ -803,7 +1025,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         speechProviderRef.current?.resetContext();
       }
     },
-    [parsed.speakableTokens.length]
+    [
+      clearLiveTranscriptState,
+      parsed.speakableTokens.length,
+      setManualDetachedSynced,
+      setMissStreakSynced,
+      syncTrackingState,
+    ]
   );
 
   const handleReset = useCallback(() => {
@@ -812,19 +1040,23 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       window.clearTimeout(wheelSyncTimerRef.current);
       wheelSyncTimerRef.current = null;
     }
+    setManualDetachedSynced(false);
     manualScrollPendingRef.current = false;
     isTouchScrollingRef.current = false;
     manualScrollUntilRef.current = 0;
     explicitVoiceScrollRef.current = false;
     allowBackwardScrollRef.current = true;
+    scrollDiffPxRef.current = 0;
+    jumpCatchUpUntilRef.current = 0;
     cursorRef.current = 0;
     setCursor(0);
-    consecutiveMissesRef.current = 0;
+    setMissStreakSynced(0);
     resetDualTrackTranscriptState(dualTrackStateRef.current);
     setElapsedSec(0);
-    setLiveTranscript('');
+    clearLiveTranscriptState();
     setIsAligned(false);
     setSimInput('');
+    lastSpeechActivityTsRef.current = performance.now();
     paceSamplesRef.current = [{ ts: performance.now(), cursor: 0 }];
     setLiveWpm(null);
 
@@ -878,10 +1110,18 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       commitDomScrollTop(scrollStateRef.current, committedTop);
     }
 
+    syncTrackingState();
+
     if (modeRef.current === 'voice' && isRunningRef.current) {
       speechProviderRef.current?.resetContext();
     }
-  }, [cancelCountdown]);
+  }, [
+    cancelCountdown,
+    clearLiveTranscriptState,
+    setManualDetachedSynced,
+    setMissStreakSynced,
+    syncTrackingState,
+  ]);
 
   const jumpRelativeChapter = useCallback(
     (direction: -1 | 1) => {
@@ -892,7 +1132,6 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         const next = chapters.find((ch) => ch.targetTokenIndex > cur + 2);
         if (next) jumpToToken(next.targetTokenIndex);
       } else {
-        // Find previous chapter before current cursor (allow 4-token grace to jump to earlier chapter)
         let prev = chapters[0];
         for (const ch of chapters) {
           if (ch.targetTokenIndex < Math.max(0, cur - 4)) {
@@ -907,7 +1146,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     [jumpToToken]
   );
 
-  // Build snapshot of state for Phone Remote & Multi-iPad Mirror Display sync
+  // Build snapshot of state for Phone Remote & Multi-iPad Mirror Display sync (v8 backward-compatible)
   const buildRemoteState = useCallback((): RemoteSyncState => {
     const s = settingsRef.current;
     const container = scrollRef.current;
@@ -940,6 +1179,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       elapsedSec: elapsedSecRef.current,
       liveTranscript: liveTranscriptRef.current,
       isAligned: isAlignedRef.current,
+      followPreset: s.followPreset,
+      trackingState: trackingStateRef.current,
     };
   }, []);
 
@@ -1018,7 +1259,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     setRemoteModalOpen(true);
   }, [startRemoteHost]);
 
-  // 1. Broadcast full snapshot ONLY when script content/title or visual settings change
+  // 1. Broadcast full snapshot ONLY when script content/title or visual/preset settings change
   useEffect(() => {
     if (!remoteHostRef.current || remoteConnectedCountRef.current === 0) return;
     remoteHostRef.current.broadcastState(buildRemoteState());
@@ -1036,10 +1277,11 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     settings.showReadingGuide,
     settings.dimReadText,
     settings.scrollLeadLines,
+    settings.followPreset,
     buildRemoteState,
   ]);
 
-  // 2. Broadcast ultra-lightweight (<120 B) cursor-tick deltas during voice following & playback
+  // 2. Broadcast ultra-lightweight (<120 B) cursor-tick deltas during voice following & trackingState changes
   useEffect(() => {
     if (!remoteHostRef.current || remoteConnectedCountRef.current === 0) return;
     remoteHostRef.current.broadcastCursorTick(
@@ -1050,6 +1292,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         aligned: isAligned,
         running: isRunning,
         mode,
+        trackingState,
       },
       buildRemoteState
     );
@@ -1059,6 +1302,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     isRunning,
     isAligned,
     elapsedSec,
+    trackingState,
     computeCurrentScrollRatio,
     buildRemoteState,
   ]);
@@ -1077,64 +1321,8 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     }
   }, []);
 
-  // Re-anchor cursor to the segment currently aligned with the reading guide line after manual scroll stops
-  const syncCursorToViewport = useCallback(() => {
-    const container = scrollRef.current;
-    if (!container || parsed.speakableTokens.length === 0) return;
-
-    const guideY =
-      container.scrollTop +
-      container.clientHeight * (settingsRef.current.guideLinePosition / 100);
-
-    let bestIndex = findNearestTokenAtY(lineCacheRef.current, guideY);
-
-    if (bestIndex === null) {
-      bestIndex = cursorRef.current;
-      let bestDist = Infinity;
-
-      // Fallback when layout cache is not yet populated
-      const seen = new Set<string>();
-      for (const token of parsed.speakableTokens) {
-        if (seen.has(token.segmentId)) continue;
-        seen.add(token.segmentId);
-
-        const el = segRefs.current.get(token.segmentId);
-        if (!el) continue;
-
-        const elCenter = getRelativeOffsetTop(el, container) + el.offsetHeight / 2;
-        const dist = Math.abs(elCenter - guideY);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIndex = token.index;
-        }
-      }
-    }
-
-    const prevCursor = cursorRef.current;
-    cursorRef.current = bestIndex;
-    setCursor(bestIndex);
-    consecutiveMissesRef.current = 0;
-    resetMonotonicFloor(scrollStateRef.current, 0);
-    allowBackwardScrollRef.current = true;
-    syncVirtualScrollTop(scrollStateRef.current, container.scrollTop);
-
-    if (
-      bestIndex !== prevCursor &&
-      (bestIndex < prevCursor || Math.abs(bestIndex - prevCursor) >= 3)
-    ) {
-      resetDualTrackTranscriptState(dualTrackStateRef.current);
-      setLiveTranscript('');
-      setIsAligned(false);
-      setSimInput('');
-      paceSamplesRef.current = [{ ts: performance.now(), cursor: cursorRef.current }];
-      setLiveWpm(null);
-      if (modeRef.current === 'voice' && isRunningRef.current) {
-        speechProviderRef.current?.resetContext();
-      }
-    }
-  }, [parsed.speakableTokens]);
-
-  const scheduleManualCursorSync = useCallback(
+  // Settle manual wheel/touch momentum without overwriting the recognized voice cursor
+  const scheduleManualScrollSettle = useCallback(
     (delayMs = 300) => {
       if (wheelSyncTimerRef.current !== null) {
         window.clearTimeout(wheelSyncTimerRef.current);
@@ -1142,90 +1330,149 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       wheelSyncTimerRef.current = window.setTimeout(() => {
         wheelSyncTimerRef.current = null;
         manualScrollPendingRef.current = false;
-        if (modeRef.current === 'voice') {
-          syncCursorToViewport();
+        const container = scrollRef.current;
+        if (container) {
+          syncVirtualScrollTop(scrollStateRef.current, container.scrollTop);
+          if (modeRef.current === 'voice' && manualDetachedRef.current) {
+            const desired = computeDesiredVoiceScrollNow();
+            if (desired !== null && Math.abs(container.scrollTop - desired) <= 10) {
+              setManualDetachedSynced(false);
+            }
+          }
         }
       }, delayMs);
     },
-    [syncCursorToViewport]
+    [computeDesiredVoiceScrollNow, setManualDetachedSynced]
   );
 
   const handleWheel = useCallback(() => {
     manualScrollPendingRef.current = true;
     manualScrollUntilRef.current = performance.now() + 1200;
     explicitVoiceScrollRef.current = false;
+    if (modeRef.current === 'voice') {
+      setManualDetachedSynced(true);
+    }
     if (scrollRef.current) {
       syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
     }
-    scheduleManualCursorSync(280);
-  }, [scheduleManualCursorSync]);
+    scheduleManualScrollSettle(280);
+  }, [scheduleManualScrollSettle, setManualDetachedSynced]);
 
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 1) {
       isTouchScrollingRef.current = true;
       touchMovedRef.current = false;
       touchStartYRef.current = e.touches[0].clientY;
+      touchStartXRef.current = e.touches[0].clientX;
       if (scrollRef.current) {
         syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
       }
     } else {
       isTouchScrollingRef.current = false;
+      lastBlankTapRef.current = null;
     }
   }, []);
 
-  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length === 1) {
-      isTouchScrollingRef.current = true;
-      if (
-        touchStartYRef.current !== null &&
-        Math.abs(e.touches[0].clientY - touchStartYRef.current) > 4
-      ) {
-        touchMovedRef.current = true;
-        manualScrollPendingRef.current = true;
+  const handleTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length === 1) {
+        isTouchScrollingRef.current = true;
+        const movedY =
+          touchStartYRef.current !== null
+            ? Math.abs(e.touches[0].clientY - touchStartYRef.current)
+            : 0;
+        const movedX =
+          touchStartXRef.current !== null
+            ? Math.abs(e.touches[0].clientX - touchStartXRef.current)
+            : 0;
+        if (movedY > 4 || movedX > 6) {
+          touchMovedRef.current = true;
+          manualScrollPendingRef.current = true;
+          if (modeRef.current === 'voice' && movedY > 4) {
+            setManualDetachedSynced(true);
+          }
+        }
+        manualScrollUntilRef.current = performance.now() + 1200;
+        explicitVoiceScrollRef.current = false;
+        if (wheelSyncTimerRef.current !== null) {
+          window.clearTimeout(wheelSyncTimerRef.current);
+          wheelSyncTimerRef.current = null;
+        }
+        if (scrollRef.current) {
+          syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
+        }
       }
-      manualScrollUntilRef.current = performance.now() + 1200;
-      explicitVoiceScrollRef.current = false;
-      if (wheelSyncTimerRef.current !== null) {
-        window.clearTimeout(wheelSyncTimerRef.current);
-        wheelSyncTimerRef.current = null;
-      }
-      if (scrollRef.current) {
-        syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
-      }
-    }
-  }, []);
+    },
+    [setManualDetachedSynced]
+  );
 
   const handleTouchEnd = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       if (e.touches.length === 0) {
         const hadMoved = touchMovedRef.current;
+        const tapX = touchStartXRef.current;
+        const tapY = touchStartYRef.current;
         isTouchScrollingRef.current = false;
         touchStartYRef.current = null;
+        touchStartXRef.current = null;
         touchMovedRef.current = false;
+
         if (scrollRef.current) {
           syncVirtualScrollTop(scrollStateRef.current, scrollRef.current.scrollTop);
         }
+
         if (hadMoved) {
+          lastBlankTapRef.current = null;
           manualScrollPendingRef.current = true;
           manualScrollUntilRef.current = performance.now() + 1200;
-          scheduleManualCursorSync(300);
+          scheduleManualScrollSettle(300);
         } else {
           manualScrollPendingRef.current = false;
+          // Touch double-tap on outer blank margin toggles cleanMode without interfering with single-tap jumpToToken
+          if (
+            tapX !== null &&
+            tapY !== null &&
+            isStageBlankMarginTarget(e.target)
+          ) {
+            const now = performance.now();
+            const prev = lastBlankTapRef.current;
+            if (
+              prev &&
+              now - prev.ts <= 320 &&
+              Math.hypot(tapX - prev.x, tapY - prev.y) <= 28 &&
+              now - lastEdgeToggleTsRef.current >= 350
+            ) {
+              lastEdgeToggleTsRef.current = now;
+              lastBlankTapRef.current = null;
+              setCleanMode((v) => !v);
+            } else {
+              lastBlankTapRef.current = { ts: now, x: tapX, y: tapY };
+            }
+          } else {
+            lastBlankTapRef.current = null;
+          }
         }
       }
     },
-    [scheduleManualCursorSync]
+    [scheduleManualScrollSettle]
   );
 
+  const handleStageDoubleClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isStageBlankMarginTarget(e.target)) return;
+    const now = performance.now();
+    if (now - lastEdgeToggleTsRef.current < 350) return;
+    lastEdgeToggleTsRef.current = now;
+    setCleanMode((v) => !v);
+  }, []);
+
   // Debounce inertial momentum scrolling (especially iPadOS 600-1200ms flick glide)
-  // so cursor re-anchoring waits until viewport movement truly settles (~300ms after last scroll).
   const handleContainerScroll = useCallback(() => {
     const container = scrollRef.current;
     if (!container) return;
     const now = performance.now();
     const currentTop = container.scrollTop;
 
-    // Ignore scroll events emitted by our own rAF, jumpToToken, or handleReset scrollTop writes
+    // Ignore scroll events emitted by our own rAF, jumpToToken, handleReturnToCursor, or handleReset writes
     const isProgrammatic = shouldIgnoreProgrammaticScrollEvent(
       {
         programmaticScrollTs: programmaticScrollTsRef.current,
@@ -1248,22 +1495,28 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     if (manualScrollPendingRef.current) {
       manualScrollUntilRef.current = now + 900;
       explicitVoiceScrollRef.current = false;
+      if (modeRef.current === 'voice') {
+        setManualDetachedSynced(true);
+      }
       syncVirtualScrollTop(scrollStateRef.current, currentTop);
-      scheduleManualCursorSync(300);
+      scheduleManualScrollSettle(300);
       return;
     }
 
-    // External user scroll (e.g. desktop scrollbar drag without wheel/touch events)
+    // External user scroll (e.g. desktop scrollbar drag or direct scrollTop gesture)
     if (Math.abs(currentTop - lastProgrammaticScrollTopRef.current) > 2) {
       manualScrollPendingRef.current = true;
       manualScrollUntilRef.current = now + 900;
       explicitVoiceScrollRef.current = false;
+      if (modeRef.current === 'voice') {
+        setManualDetachedSynced(true);
+      }
       syncVirtualScrollTop(scrollStateRef.current, currentTop);
-      scheduleManualCursorSync(300);
+      scheduleManualScrollSettle(300);
     }
-  }, [scheduleManualCursorSync]);
+  }, [scheduleManualScrollSettle, setManualDetachedSynced]);
 
-  // 60fps/120fps smooth scroll engine (line cache + intra-line interpolation + monotonic anti-jitter + adaptive damping)
+  // 60fps/120fps smooth scroll engine (line cache + intra-line interpolation + monotonic anti-jitter + preset adaptive damping)
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
@@ -1282,6 +1535,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
         const currentMode = modeRef.current;
         const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
         const manualOverrideActive =
+          manualDetachedRef.current ||
           isTouchScrollingRef.current ||
           manualScrollPendingRef.current ||
           now <= manualScrollUntilRef.current;
@@ -1296,7 +1550,6 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               container.clientHeight * (settingsRef.current.guideLinePosition / 100);
             const linePx = settingsRef.current.fontSize * settingsRef.current.lineHeight;
 
-            // Lazily warm cache once if mounted before layout effect finished
             if (lineCacheRef.current.lines.length === 0 && segRefs.current.size > 0) {
               lineCacheRef.current = buildLineLayoutCache(
                 tokens,
@@ -1315,7 +1568,6 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
               maxScrollTop: maxScroll,
             });
 
-            // Safe fallback if cache is still unavailable (e.g. unmeasured DOM in headless stub)
             if (desiredScroll === null) {
               const targetIdx = Math.min(cursorRef.current, tokens.length - 1);
               const segId = tokens[targetIdx]?.segmentId;
@@ -1336,17 +1588,22 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             if (desiredScroll !== null) {
               const prevScrollTop = container.scrollTop;
               const allowBackward = allowBackwardScrollRef.current;
+              const dampingConfig = getFollowPresetDampingConfig(
+                settingsRef.current.followPreset
+              );
               const step = stepVoiceScroll(scrollStateRef.current, {
                 desiredScroll,
                 actualScrollTop: prevScrollTop,
                 maxScrollTop: maxScroll,
                 dt,
                 lineHeightPx: linePx,
+                config: dampingConfig,
                 monotonicGuard: {
                   enabled: true,
                   allowBackward,
                 },
               });
+              scrollDiffPxRef.current = step.settled ? 0 : step.diff;
               if (allowBackward) {
                 allowBackwardScrollRef.current = false;
               }
@@ -1382,6 +1639,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           isRunningRef.current &&
           !manualOverrideActive
         ) {
+          scrollDiffPxRef.current = 0;
           const step = stepAutoScroll(scrollStateRef.current, {
             actualScrollTop: container.scrollTop,
             maxScrollTop: maxScroll,
@@ -1395,13 +1653,18 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             commitDomScrollTop(scrollStateRef.current, container.scrollTop);
           }
           if (step.reachedEnd) {
+            isRunningRef.current = false;
             setIsRunning(false);
           }
         } else {
+          scrollDiffPxRef.current = 0;
           // Keep virtual accumulator synced while paused, manual mode, or user wheel/touch scrolling
           syncVirtualScrollTop(scrollStateRef.current, container.scrollTop);
           lastProgrammaticScrollTopRef.current = container.scrollTop;
         }
+
+        // Evaluate 4-state indicator transitions (zero re-renders unless discrete state string changes)
+        syncTrackingState(now);
 
         // In auto/manual modes, broadcast lightweight cursor-tick (~12 Hz) so secondary iPads stay in lockstep
         if (
@@ -1421,6 +1684,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
                 aligned: isAlignedRef.current,
                 running: isRunningRef.current,
                 mode: currentMode,
+                trackingState: trackingStateRef.current,
               },
               buildRemoteState
             );
@@ -1433,7 +1697,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
     rafId = window.requestAnimationFrame(frame);
     return () => window.cancelAnimationFrame(rafId);
-  }, [parsed.speakableTokens]);
+  }, [parsed.speakableTokens, buildRemoteState, syncTrackingState]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1610,7 +1874,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     };
   }, [updateSettings]);
 
-  const theme = THEME_STYLES[settings.theme];
+  const theme = PROMPTER_THEME_STYLES[settings.theme];
   const progressPct =
     parsed.speakableCount > 0
       ? Math.min(100, Math.round((cursor / parsed.speakableCount) * 100))
@@ -1628,6 +1892,35 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
     .filter(Boolean)
     .join(' ');
 
+  const interimDisplaySlice = liveInterimTranscript.slice(-28);
+  const finalDisplayBudget = Math.max(14, 42 - interimDisplaySlice.length);
+  const finalDisplaySlice = liveFinalTranscript.slice(-finalDisplayBudget);
+
+  const footerStatusBadge = useMemo(() => {
+    if (trackingState === 'reconnecting') {
+      return {
+        label: '重連中',
+        cls: 'border border-rose-500/45 bg-rose-500/20 text-rose-300',
+      };
+    }
+    if (trackingState === 'catching') {
+      return {
+        label: '追趕重對齊',
+        cls: 'border border-sky-500/45 bg-sky-500/20 text-sky-300',
+      };
+    }
+    if (trackingState === 'waiting' || !isAligned) {
+      return {
+        label: isRunning ? '等待語音' : '待命',
+        cls: 'border border-amber-500/40 bg-amber-500/20 text-amber-300',
+      };
+    }
+    return {
+      label: '已鎖定',
+      cls: 'border border-emerald-500/40 bg-emerald-500/20 text-emerald-300',
+    };
+  }, [trackingState, isAligned, isRunning]);
+
   return (
     <div
       ref={rootRef}
@@ -1643,289 +1936,357 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
       {/* Top Broadcast Control Bar (hidden in Zen / Clean filming mode) */}
       {!cleanMode && (
-      <header className="z-30 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0d1017] px-2.5 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
-        {/* Left: Back + Title + Timer */}
-        <div className="flex items-center gap-2 sm:gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              stopVoiceTracking();
-              onExit();
-            }}
-            title="返回編輯"
-            className="flex items-center gap-1.5 rounded-lg bg-white/5 px-2 py-1.5 text-xs font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:px-2.5 cursor-pointer"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            <span className="hidden sm:inline">返回編輯</span>
-          </button>
-
-          <div className="hidden max-w-44 truncate text-sm font-semibold text-white lg:block">
-            {activeDoc?.title || '提詞模式'}
-          </div>
-
-          <div className="flex items-center gap-1.5 rounded-lg bg-black/40 px-2 py-1 text-[11px] ring-1 ring-white/10 sm:gap-2 sm:px-2.5 sm:text-xs">
-            <span className="font-mono-num font-semibold text-cyan-300">
-              {formatClock(elapsedSec)}
-            </span>
-            <span className="hidden text-slate-600 sm:inline">/</span>
-            <span className="font-mono-num hidden text-slate-400 sm:inline" title="預估剩餘講時">
-              剩餘 {formatClock(estRemainingSec)}
-            </span>
-            <span className="font-mono-num text-[11px] text-emerald-400">
-              {progressPct}%
-            </span>
-          </div>
-        </div>
-
-        {/* Center: Mode switcher + Play/Pause + Reset */}
-        <div className="order-3 flex w-full items-center justify-between gap-1.5 sm:order-none sm:w-auto sm:justify-center sm:gap-2">
-          <div className="flex rounded-xl bg-black/50 p-0.5 ring-1 ring-white/10 sm:p-1">
-            {(
-              [
-                { id: 'voice', label: '語音', fullLabel: '語音跟隨', icon: Mic },
-                { id: 'auto', label: '定速', fullLabel: '定速捲動', icon: Gauge },
-                { id: 'manual', label: '手動', fullLabel: '手動', icon: Hand },
-              ] as const
-            ).map((item) => {
-              const Icon = item.icon;
-              const active = mode === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleModeChange(item.id)}
-                  className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition sm:gap-1.5 sm:px-2.5 sm:text-xs cursor-pointer ${
-                    active
-                      ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/40'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span className="sm:hidden">{item.label}</span>
-                  <span className="hidden sm:inline">{item.fullLabel}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {mode !== 'manual' && (
+        <header className="z-30 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0d1017] px-2.5 py-2 sm:gap-2.5 sm:px-4 sm:py-2.5">
+          {/* Left: Back + Title + Timer */}
+          <div className="flex items-center gap-2 sm:gap-2.5">
             <button
               type="button"
-              onClick={togglePlayPause}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold shadow-lg transition sm:flex-none sm:px-4 sm:py-2 cursor-pointer ${
-                isRunning
-                  ? 'bg-rose-500 text-white shadow-rose-500/25 hover:bg-rose-400'
-                  : 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-slate-950 shadow-cyan-500/25 hover:brightness-110'
-              }`}
+              onClick={() => {
+                stopVoiceTracking();
+                onExit();
+              }}
+              title="返回編輯"
+              className="flex items-center gap-1.5 rounded-lg bg-white/5 px-2 py-1.5 text-xs font-medium text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:px-2.5 cursor-pointer"
             >
-              {mode === 'voice' ? (
-                isRunning ? (
+              <ArrowLeft className="h-4 w-4" />
+              <span className="hidden sm:inline">返回編輯</span>
+            </button>
+
+            <div className="hidden max-w-36 truncate text-sm font-semibold text-white xl:block">
+              {activeDoc?.title || '提詞模式'}
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-lg bg-black/40 px-2 py-1 text-[11px] ring-1 ring-white/10 sm:gap-2 sm:px-2.5 sm:text-xs">
+              <span className="font-mono-num font-semibold text-cyan-300">
+                {formatClock(elapsedSec)}
+              </span>
+              <span className="hidden text-slate-600 md:inline">/</span>
+              <span
+                className="font-mono-num hidden text-slate-400 md:inline"
+                title="預估剩餘講時"
+              >
+                剩餘 {formatClock(estRemainingSec)}
+              </span>
+              <span className="font-mono-num text-[11px] text-emerald-400">
+                {progressPct}%
+              </span>
+            </div>
+          </div>
+
+          {/* Center: Mode switcher + 3-Way Follow Preset Capsule / Auto Speed + Play/Pause + Reset */}
+          <div className="order-3 flex w-full flex-wrap items-center justify-between gap-1.5 sm:order-none sm:w-auto sm:justify-center sm:gap-2">
+            <div className="flex rounded-xl bg-black/50 p-0.5 ring-1 ring-white/10 sm:p-1">
+              {(
+                [
+                  { id: 'voice', label: '語音', fullLabel: '語音跟隨', icon: Mic },
+                  { id: 'auto', label: '定速', fullLabel: '定速捲動', icon: Gauge },
+                  { id: 'manual', label: '手動', fullLabel: '手動', icon: Hand },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = mode === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleModeChange(item.id)}
+                    className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition sm:gap-1.5 sm:px-2.5 sm:text-xs cursor-pointer ${
+                      active
+                        ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/40'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span className="md:hidden">{item.label}</span>
+                    <span className="hidden md:inline">{item.fullLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Compact 3-way Follow Preset Quick Capsule (柔和 / 標準 / 靈敏) */}
+            <div
+              data-testid="follow-preset-capsule"
+              data-follow-preset={settings.followPreset}
+              role="group"
+              aria-label="跟隨節奏"
+              className="inline-flex items-center gap-0.5 rounded-full border border-white/15 bg-black/45 p-0.5"
+            >
+              {FOLLOW_PRESET_ORDER.map((presetId) => {
+                const cfg = FOLLOW_PRESETS[presetId];
+                const active = settings.followPreset === presetId;
+                return (
+                  <button
+                    key={presetId}
+                    type="button"
+                    data-testid={`follow-preset-${presetId}`}
+                    onClick={() => updateSettings({ followPreset: presetId })}
+                    title={`${cfg.label}：${cfg.description}（前瞻 ${cfg.scrollLeadLines} 行）`}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                      active
+                        ? theme.presetActiveBtn
+                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    {cfg.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Visual Auto-scroll speed − / + quick adjuster in auto mode */}
+            {mode === 'auto' && (
+              <div className="inline-flex items-center rounded-xl bg-black/45 ring-1 ring-white/15">
+                <button
+                  type="button"
+                  data-testid="auto-speed-dec"
+                  onClick={() =>
+                    updateSettings({
+                      autoScrollSpeed: Math.max(15, settings.autoScrollSpeed - 5),
+                    })
+                  }
+                  title="減慢捲動速度 (↑)"
+                  className="rounded-l-xl p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <span className="font-mono-num px-1.5 text-[11px] font-semibold text-cyan-300">
+                  {settings.autoScrollSpeed} px/s
+                </span>
+                <button
+                  type="button"
+                  data-testid="auto-speed-inc"
+                  onClick={() =>
+                    updateSettings({
+                      autoScrollSpeed: Math.min(220, settings.autoScrollSpeed + 5),
+                    })
+                  }
+                  title="加快捲動速度 (↓)"
+                  className="rounded-r-xl p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {mode !== 'manual' && (
+              <button
+                type="button"
+                onClick={togglePlayPause}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold shadow-lg transition sm:flex-none sm:px-3.5 sm:py-2 cursor-pointer ${
+                  isRunning
+                    ? 'bg-rose-500 text-white shadow-rose-500/25 hover:bg-rose-400'
+                    : 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-slate-950 shadow-cyan-500/25 hover:brightness-110'
+                }`}
+              >
+                {mode === 'voice' ? (
+                  isRunning ? (
+                    <>
+                      <MicOff className="h-4 w-4" />
+                      暫停
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-4 w-4" />
+                      <span className="md:hidden">開始</span>
+                      <span className="hidden md:inline">開始收音</span>
+                    </>
+                  )
+                ) : isRunning ? (
                   <>
-                    <MicOff className="h-4 w-4" />
+                    <Pause className="h-4 w-4" />
                     暫停
                   </>
                 ) : (
                   <>
-                    <Mic className="h-4 w-4" />
-                    <span className="sm:hidden">開始</span>
-                    <span className="hidden sm:inline">開始收音跟隨</span>
+                    <Play className="h-4 w-4" />
+                    開始
                   </>
-                )
-              ) : isRunning ? (
-                <>
-                  <Pause className="h-4 w-4" />
-                  暫停
-                </>
-              ) : (
-                <>
-                  <Play className="h-4 w-4" />
-                  開始
-                </>
-              )}
-            </button>
-          )}
+                )}
+              </button>
+            )}
 
-          <button
-            type="button"
-            onClick={handleReset}
-            title="回到開頭 (R)"
-            className="rounded-lg bg-white/5 p-1.5 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:p-2 cursor-pointer"
-          >
-            <RotateCcw className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Right: Quick Font Size, Remote, Chapters, Mirror, Simulator, Fullscreen, Settings */}
-        <div className="flex items-center gap-1 sm:gap-1.5">
-          <div className="hidden items-center rounded-lg bg-white/5 ring-1 ring-white/10 sm:flex">
             <button
               type="button"
-              onClick={() =>
-                updateSettings({ fontSize: Math.max(28, settings.fontSize - 4) })
-              }
-              title="縮小字體"
-              className="p-1.5 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
+              onClick={handleReset}
+              title="回到開頭 (R)"
+              className="rounded-lg bg-white/5 p-1.5 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:p-2 cursor-pointer"
             >
-              <Minus className="h-3.5 w-3.5" />
-            </button>
-            <span className="font-mono-num px-1.5 text-[11px] text-slate-300">
-              {settings.fontSize}
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                updateSettings({ fontSize: Math.min(160, settings.fontSize + 4) })
-              }
-              title="放大字體"
-              className="p-1.5 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
+              <RotateCcw className="h-4 w-4" />
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={openRemoteModal}
-            title="多機連線：手機遙控與副 iPad 同步螢幕"
-            className={`relative flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
-              remoteConnectedCount > 0
-                ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/50'
-                : remoteRoomCode
-                ? 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/40'
-                : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
-            }`}
-          >
-            <Smartphone className="h-4 w-4" />
-            <span className="hidden lg:inline">多機</span>
-            {remoteConnectedCount > 0 && (
-              <span className="font-mono-num rounded bg-emerald-400/20 px-1 text-[10px] font-bold text-emerald-200">
-                {remoteConnectedCount}
-              </span>
-            )}
-          </button>
-
-          {parsed.chapters.length > 0 && (
-            <div className="relative">
+          {/* Right: Quick Font Size, Remote, Chapters, Mirror, Simulator, Fullscreen, CleanMode, Settings */}
+          <div className="flex items-center gap-1 sm:gap-1.5">
+            <div className="hidden items-center rounded-lg bg-white/5 ring-1 ring-white/10 sm:flex">
               <button
                 type="button"
-                onClick={() => setChaptersOpen((v) => !v)}
-                title="段落書籤快速跳轉 ([ / ])"
-                className={`flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
-                  chaptersOpen
-                    ? 'bg-cyan-500/20 text-cyan-300 ring-cyan-400/40'
-                    : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
-                }`}
+                onClick={() =>
+                  updateSettings({ fontSize: Math.max(28, settings.fontSize - 4) })
+                }
+                title="縮小字體"
+                className="p-1.5 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
               >
-                <Bookmark className="h-4 w-4" />
-                <span className="hidden xl:inline">章節</span>
+                <Minus className="h-3.5 w-3.5" />
               </button>
-
-              {chaptersOpen && (
-                <>
-                  <div
-                    onClick={() => setChaptersOpen(false)}
-                    className="fixed inset-0 z-40"
-                  />
-                  <div className="fixed left-3 right-3 top-[calc(var(--pwa-safe-top)+3.5rem)] z-50 rounded-xl border border-white/15 bg-[#11151d] p-2.5 shadow-2xl sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-64">
-                    <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      段落書籤（NG 快速重唸）
-                    </div>
-                    <div className="mt-1 max-h-64 space-y-1 overflow-y-auto">
-                      {parsed.chapters.map((ch) => (
-                        <button
-                          key={ch.id}
-                          type="button"
-                          onClick={() => {
-                            jumpToToken(ch.targetTokenIndex);
-                            setChaptersOpen(false);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 transition hover:bg-cyan-500/15 hover:text-cyan-200 cursor-pointer"
-                        >
-                          <Bookmark className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                          <span className="truncate">{ch.title}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
+              <span className="font-mono-num px-1.5 text-[11px] text-slate-300">
+                {settings.fontSize}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSettings({ fontSize: Math.min(160, settings.fontSize + 4) })
+                }
+                title="放大字體"
+                className="p-1.5 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
             </div>
-          )}
 
-          <button
-            type="button"
-            onClick={() =>
-              updateSettings({ mirrorHorizontal: !settings.mirrorHorizontal })
-            }
-            title="水平鏡像翻轉 (M)"
-            className={`rounded-lg p-2 ring-1 transition cursor-pointer ${
-              settings.mirrorHorizontal
-                ? 'bg-cyan-500/20 text-cyan-300 ring-cyan-400/40'
-                : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
-            }`}
-          >
-            <FlipHorizontal2 className="h-4 w-4" />
-          </button>
+            <button
+              type="button"
+              onClick={openRemoteModal}
+              title="多機連線：手機遙控與副 iPad 同步螢幕"
+              className={`relative flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
+                remoteConnectedCount > 0
+                  ? 'bg-emerald-500/20 text-emerald-300 ring-emerald-400/50'
+                  : remoteRoomCode
+                  ? 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/40'
+                  : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
+              }`}
+            >
+              <Smartphone className="h-4 w-4" />
+              <span className="hidden xl:inline">多機</span>
+              {remoteConnectedCount > 0 && (
+                <span className="font-mono-num rounded bg-emerald-400/20 px-1 text-[10px] font-bold text-emerald-200">
+                  {remoteConnectedCount}
+                </span>
+              )}
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setSimOpen((v) => !v)}
-            title="無麥克風模擬說話測試"
-            className={`hidden rounded-lg p-2 ring-1 transition sm:inline-flex cursor-pointer ${
-              simOpen
-                ? 'bg-amber-500/20 text-amber-300 ring-amber-400/40'
-                : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
-            }`}
-          >
-            <Terminal className="h-4 w-4" />
-          </button>
+            {parsed.chapters.length > 0 && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setChaptersOpen((v) => !v)}
+                  title="段落書籤快速跳轉 ([ / ])"
+                  className={`flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-medium ring-1 transition cursor-pointer ${
+                    chaptersOpen
+                      ? 'bg-cyan-500/20 text-cyan-300 ring-cyan-400/40'
+                      : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  <Bookmark className="h-4 w-4" />
+                  <span className="hidden xl:inline">章節</span>
+                </button>
 
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            title="切換全螢幕 (F)"
-            className="hidden rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:inline-flex cursor-pointer"
-          >
-            {isFullscreen ? (
-              <Minimize2 className="h-4 w-4" />
-            ) : (
-              <Maximize2 className="h-4 w-4" />
+                {chaptersOpen && (
+                  <>
+                    <div
+                      onClick={() => setChaptersOpen(false)}
+                      className="fixed inset-0 z-40"
+                    />
+                    <div className="fixed top-[calc(var(--pwa-safe-top)+3.5rem)] right-3 left-3 z-50 rounded-xl border border-white/15 bg-[#11151d] p-2.5 shadow-2xl sm:absolute sm:top-full sm:right-0 sm:left-auto sm:mt-2 sm:w-64">
+                      <div className="px-2 py-1 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+                        段落書籤（NG 快速重唸）
+                      </div>
+                      <div className="mt-1 max-h-64 space-y-1 overflow-y-auto">
+                        {parsed.chapters.map((ch) => (
+                          <button
+                            key={ch.id}
+                            type="button"
+                            onClick={() => {
+                              jumpToToken(ch.targetTokenIndex);
+                              setChaptersOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-slate-200 transition hover:bg-cyan-500/15 hover:text-cyan-200 cursor-pointer"
+                          >
+                            <Bookmark className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                            <span className="truncate">{ch.title}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
             )}
-          </button>
 
-          <button
-            type="button"
-            onClick={() => setCleanMode(true)}
-            title="純淨拍攝模式：隱藏上下工具列 (H)"
-            className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
-          >
-            <EyeOff className="h-4 w-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateSettings({ mirrorHorizontal: !settings.mirrorHorizontal })
+              }
+              title="水平鏡像翻轉 (M)"
+              className={`rounded-lg p-2 ring-1 transition cursor-pointer ${
+                settings.mirrorHorizontal
+                  ? 'bg-cyan-500/20 text-cyan-300 ring-cyan-400/40'
+                  : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
+              }`}
+            >
+              <FlipHorizontal2 className="h-4 w-4" />
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            title="開啟進階設定"
-            className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
-          >
-            <Settings className="h-4 w-4" />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => setSimOpen((v) => !v)}
+              title="無麥克風模擬說話測試"
+              className={`hidden rounded-lg p-2 ring-1 transition sm:inline-flex cursor-pointer ${
+                simOpen
+                  ? 'bg-amber-500/20 text-amber-300 ring-amber-400/40'
+                  : 'bg-white/5 text-slate-300 ring-white/10 hover:bg-white/10'
+              }`}
+            >
+              <Terminal className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              title="切換全螢幕 (F)"
+              className="hidden rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white sm:inline-flex cursor-pointer"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-4 w-4" />
+              ) : (
+                <Maximize2 className="h-4 w-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCleanMode(true)}
+              title="純淨拍攝模式：隱藏上下工具列 (H)"
+              className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              <EyeOff className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="開啟進階設定"
+              className="rounded-lg bg-white/5 p-2 text-slate-300 ring-1 ring-white/10 transition hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
       )}
 
-      {/* Discreet corner controls when Zen / Clean filming mode is active */}
+      {/* Touch-friendly 44x44pt corner controls in Clean Mode (always visible without hover, respecting --pwa-safe-top) */}
       {cleanMode && (
-        <div className="fixed right-3 top-[calc(var(--pwa-safe-top)+0.75rem)] z-40 flex items-center gap-1.5 opacity-40 transition hover:opacity-100">
+        <div className="fixed top-[calc(var(--pwa-safe-top)+0.65rem)] right-3 z-40 flex items-center gap-2">
           {mode !== 'manual' && (
             <button
               type="button"
               onClick={togglePlayPause}
               title="開始／暫停"
-              className={`rounded-full p-2.5 shadow-lg ring-1 cursor-pointer ${
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full shadow-lg ring-1 backdrop-blur-md transition active:scale-95 cursor-pointer ${
                 isRunning
-                  ? 'bg-rose-500/80 text-white ring-rose-400/50'
-                  : 'bg-cyan-500/80 text-slate-950 ring-cyan-300/60'
+                  ? 'bg-rose-500/85 text-white ring-rose-300/50'
+                  : 'bg-cyan-400/90 text-slate-950 ring-cyan-200/60'
               }`}
             >
               {isRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
@@ -1933,12 +2294,13 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
           )}
           <button
             type="button"
+            data-testid="clean-mode-exit-btn"
             onClick={() => setCleanMode(false)}
-            title="顯示控制列 (H / Esc)"
-            className="flex items-center gap-1 rounded-full bg-black/75 px-3 py-2 text-xs font-medium text-slate-200 ring-1 ring-white/20 cursor-pointer"
+            title="退出純淨模式 (H / Esc)"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-white/25 bg-slate-900/80 px-3.5 text-xs font-bold text-slate-50 shadow-[0_4px_14px_rgba(0,0,0,0.45)] backdrop-blur-md transition active:scale-95 cursor-pointer"
           >
-            <Eye className="h-4 w-4 text-cyan-300" />
-            顯示工具列
+            <X className="h-4 w-4 text-cyan-300" />
+            <span>退出</span>
           </button>
         </div>
       )}
@@ -1963,7 +2325,7 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
             type="button"
             onClick={() => {
               setSimInput('');
-              setLiveTranscript('');
+              clearLiveTranscriptState();
             }}
             className="rounded-lg bg-white/10 px-2.5 py-1.5 text-slate-200 hover:bg-white/20 cursor-pointer"
           >
@@ -1981,21 +2343,42 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
       )}
 
       {/* Main Prompter Stage */}
-      <div className="relative flex-1 overflow-hidden">
-        {/* Reading Focus Guide Line */}
-        {settings.showReadingGuide && (
+      <div
+        onDoubleClick={handleStageDoubleClick}
+        className="relative flex-1 overflow-hidden"
+      >
+        {/* Eye-line Soft Reading Band + 4-State Pure Dot (OUTSIDE mirrorTransform!) */}
+        <EyeLineReadingBand
+          guideLinePosition={settings.guideLinePosition}
+          lineHeightPx={settings.fontSize * settings.lineHeight}
+          showReadingGuide={settings.showReadingGuide}
+          trackingState={trackingState}
+          themeKey={settings.theme}
+        />
+
+        {/* Non-blocking consecutive miss hint pill at safe top edge (OUTSIDE mirrorTransform) */}
+        {mode === 'voice' && isRunning && missStreak >= 3 && (
           <div
-            className="pointer-events-none absolute inset-x-0 z-10 flex items-center"
-            style={{ top: `${settings.guideLinePosition}%`, transform: 'translateY(-50%)' }}
+            data-testid="miss-streak-hint"
+            data-miss-streak={missStreak}
+            className="pointer-events-none absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-amber-400/45 bg-amber-950/80 px-3.5 py-1 text-[11px] font-semibold whitespace-nowrap text-amber-100 shadow-lg backdrop-blur-md"
           >
-            <div className="flex items-center pl-2 text-cyan-400/80">
-              <ChevronRight className="h-7 w-7" strokeWidth={2.5} />
-            </div>
-            <div className="h-px flex-1 bg-gradient-to-r from-cyan-400/40 via-cyan-400/12 to-cyan-400/40" />
-            <div className="flex items-center pr-2 text-cyan-400/80 rotate-180">
-              <ChevronRight className="h-7 w-7" strokeWidth={2.5} />
-            </div>
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+            <span>暫未對齊，可輕點文字跳轉</span>
           </div>
+        )}
+
+        {/* Non-blocking "Return to recognized cursor" pill when manually scrolled away in voice mode (OUTSIDE mirrorTransform) */}
+        {mode === 'voice' && isManualDetached && (
+          <button
+            type="button"
+            data-testid="return-to-cursor-btn"
+            onClick={handleReturnToCursor}
+            className="absolute right-4 bottom-4 z-30 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-cyan-400/55 bg-slate-950/90 px-3.5 py-1.5 text-xs font-bold text-cyan-100 shadow-[0_4px_14px_rgba(0,0,0,0.5)] backdrop-blur-md transition hover:bg-slate-900 active:scale-95 cursor-pointer"
+          >
+            <CornerUpLeft className="h-3.5 w-3.5 text-cyan-300" />
+            <span>回到目前辨識點</span>
+          </button>
         )}
 
         {/* Top & Bottom subtle edge fade */}
@@ -2034,128 +2417,168 @@ export const PrompterView: React.FC<PrompterViewProps> = ({ onExit }) => {
 
       {/* Bottom Live Telemetry & Transcript Footer */}
       {!cleanMode && (
-      <footer className="z-20 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0c0f15] px-4 py-2.5 text-xs">
-        {/* Left: Mic Status + Real-time VU Meter */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2.5 w-2.5 rounded-full ${
-                mode === 'voice' && isRunning
-                  ? speechStatus === 'listening'
-                    ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_#34d399]'
-                    : 'animate-pulse bg-amber-400'
-                  : mode === 'auto' && isRunning
-                  ? 'bg-cyan-400'
-                  : 'bg-slate-600'
-              }`}
-            />
-            <span className="font-medium text-slate-200">
-              {mode === 'voice'
-                ? isRunning
-                  ? speechStatus === 'reconnecting'
-                    ? '語音重連中…'
-                    : '麥克風即時跟隨中'
-                  : '待命中（按空白鍵開始）'
-                : mode === 'auto'
-                ? isRunning
-                  ? `定速捲動 (${settings.autoScrollSpeed} px/s)`
-                  : '定速模式已暫停'
-                : '手動捲動模式'}
-            </span>
-          </div>
-
-          {/* 10-bar VU meter (updated imperatively via DOM refs for zero 60fps React re-renders) */}
-          {mode === 'voice' && (
-            <div className="flex h-4 items-end gap-0.5" title="麥克風收音音量">
-              {Array.from({ length: 10 }).map((_, idx) => (
-                <div
-                  key={idx}
-                  ref={(node) => {
-                    vuBarRefs.current[idx] = node;
-                  }}
-                  className="w-1 rounded-full transition-colors duration-75"
-                  style={{
-                    height: `${35 + idx * 6.5}%`,
-                    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-                  }}
-                />
-              ))}
-            </div>
-          )}
-
-          {/* Live Speaking Pace (WPM) Meter */}
-          {mode === 'voice' && liveWpm !== null && (
-            <div
-              title={`目標語速 ${settings.wordsPerMinute} 字/分`}
-              className={`font-mono-num flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${
-                liveWpm > settings.wordsPerMinute * 1.2
-                  ? 'bg-amber-500/20 text-amber-300 ring-amber-400/40'
-                  : liveWpm < settings.wordsPerMinute * 0.75
-                  ? 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/35'
-                  : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
-              }`}
-            >
-              <span>{liveWpm} 字/分</span>
-              <span className="hidden sm:inline">
-                {liveWpm > settings.wordsPerMinute * 1.2
-                  ? '· 略快'
-                  : liveWpm < settings.wordsPerMinute * 0.75
-                  ? '· 略慢'
-                  : '· 適中'}
+        <footer className="z-20 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0c0f15] px-4 py-2.5 text-xs">
+          {/* Left: Mic Status + Honest Feedback (iPad Pulse vs Desktop 10-bar VU Meter) */}
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <span
+                className={`h-2.5 w-2.5 rounded-full ${
+                  mode === 'voice' && isRunning
+                    ? trackingState === 'reconnecting'
+                      ? 'fp-dot-reconnecting bg-rose-400 shadow-[0_0_8px_#fb7185]'
+                      : trackingState === 'waiting'
+                      ? 'fp-dot-waiting bg-amber-400 shadow-[0_0_8px_#fbbf24]'
+                      : trackingState === 'catching'
+                      ? 'fp-dot-catching bg-sky-400 shadow-[0_0_10px_#38bdf8]'
+                      : 'fp-dot-tracking bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                    : mode === 'auto' && isRunning
+                    ? 'bg-cyan-400'
+                    : 'bg-slate-600'
+                }`}
+              />
+              <span className="font-medium text-slate-200">
+                {mode === 'voice'
+                  ? isRunning
+                    ? trackingState === 'reconnecting'
+                      ? '語音重連中…'
+                      : trackingState === 'waiting'
+                      ? '等待語音輸入…'
+                      : trackingState === 'catching'
+                      ? '加速追趕重對齊…'
+                      : '麥克風即時跟隨中'
+                    : '待命中（按空白鍵開始）'
+                  : mode === 'auto'
+                  ? isRunning
+                    ? `定速捲動 (${settings.autoScrollSpeed} px/s)`
+                    : '定速模式已暫停'
+                  : '手動捲動模式'}
               </span>
             </div>
-          )}
-        </div>
 
-        {/* Center: Live ASR Transcript Preview */}
-        {settings.showLiveTranscript && (
-          <div className="flex min-w-0 flex-1 items-center justify-center gap-2 px-2">
-            {liveTranscript ? (
-              <div className="flex max-w-xl items-center gap-2 truncate rounded-full bg-white/5 px-3 py-1 ring-1 ring-white/10">
-                <span
-                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                    isAligned
-                      ? 'bg-emerald-500/20 text-emerald-300'
-                      : 'bg-amber-500/20 text-amber-300'
-                  }`}
+            {/* Honest feedback: single-dot recognition pulse on iPad native Web Speech; real 10-bar VU on Desktop / Deepgram */}
+            {mode === 'voice' &&
+              (useExclusiveAppleSpeechUI ? (
+                <div
+                  data-testid="apple-speech-pulse"
+                  data-pulsing={appleSpeechPulsing ? 'true' : 'false'}
+                  title="iPad 原生語音辨識回傳脈動"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] text-slate-200 ring-1 ring-white/10"
                 >
-                  {isAligned ? '已鎖定' : '等待對齊'}
-                </span>
-                <span className="truncate text-slate-300">
-                  「{liveTranscript.slice(-42)}」
+                  <span
+                    className={`h-2 w-2 rounded-full transition-transform duration-150 ${
+                      !isRunning
+                        ? 'bg-slate-500'
+                        : appleSpeechPulsing
+                        ? 'scale-125 bg-cyan-300 shadow-[0_0_10px_#22d3ee]'
+                        : 'fp-dot-tracking bg-cyan-400/80 shadow-[0_0_6px_rgba(34,211,238,0.55)]'
+                    }`}
+                  />
+                  <span>{isRunning ? '辨識脈動' : '待命'}</span>
+                </div>
+              ) : (
+                <div
+                  data-testid="desktop-vu-meter"
+                  className="flex h-4 items-end gap-0.5"
+                  title="麥克風收音音量"
+                >
+                  {Array.from({ length: 10 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      ref={(node) => {
+                        vuBarRefs.current[idx] = node;
+                      }}
+                      className="w-1 rounded-full transition-colors duration-75"
+                      style={{
+                        height: `${35 + idx * 6.5}%`,
+                        backgroundColor: 'rgba(255, 255, 255, 0.1)',
+                      }}
+                    />
+                  ))}
+                </div>
+              ))}
+
+            {/* Live Speaking Pace (WPM) Meter */}
+            {mode === 'voice' && liveWpm !== null && (
+              <div
+                title={`目標語速 ${settings.wordsPerMinute} 字/分`}
+                className={`font-mono-num flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${
+                  liveWpm > settings.wordsPerMinute * 1.2
+                    ? 'bg-amber-500/20 text-amber-300 ring-amber-400/40'
+                    : liveWpm < settings.wordsPerMinute * 0.75
+                    ? 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/35'
+                    : 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35'
+                }`}
+              >
+                <span>{liveWpm} 字/分</span>
+                <span className="hidden sm:inline">
+                  {liveWpm > settings.wordsPerMinute * 1.2
+                    ? '· 略快'
+                    : liveWpm < settings.wordsPerMinute * 0.75
+                    ? '· 略慢'
+                    : '· 適中'}
                 </span>
               </div>
-            ) : (
-              <span className="hidden text-slate-500 sm:inline">
-                點擊任一字詞即可重新定位 · 臨場發揮時畫面會自動等待你回到講稿
-              </span>
             )}
           </div>
-        )}
 
-        {/* Right: Keyboard hints */}
-        <div className="hidden items-center gap-2 text-[11px] text-slate-500 lg:flex">
-          <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">Space</kbd>
-          <span>開始/暫停</span>
-          <span>·</span>
-          <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">M</kbd>
-          <span>鏡像</span>
-          <span>·</span>
-          <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">F</kbd>
-          <span>全螢幕</span>
-          <span>·</span>
-          <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">H</kbd>
-          <span>純淨</span>
-          <span>·</span>
-          <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">R</kbd>
-          <span>歸零</span>
-        </div>
-      </footer>
+          {/* Center: Live ASR Transcript Preview distinguishing solid final & light italic interim */}
+          {settings.showLiveTranscript && (
+            <div className="flex min-w-0 flex-1 items-center justify-center gap-2 px-2">
+              {liveTranscript ? (
+                <div className="flex max-w-xl items-center gap-2 truncate rounded-full bg-white/5 px-3 py-1 ring-1 ring-white/10">
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${footerStatusBadge.cls}`}
+                  >
+                    {footerStatusBadge.label}
+                  </span>
+                  <span className="truncate">
+                    <span className="text-slate-400">「</span>
+                    <span
+                      data-testid="transcript-final"
+                      className="text-slate-100"
+                    >
+                      {finalDisplaySlice}
+                    </span>
+                    <span
+                      data-testid="transcript-interim"
+                      className="text-sky-300/80 italic"
+                    >
+                      {interimDisplaySlice}
+                    </span>
+                    <span className="text-slate-400">」</span>
+                  </span>
+                </div>
+              ) : (
+                <span className="hidden text-slate-500 sm:inline">
+                  點擊任一字詞即可重新定位 · 雙擊左右空白邊緣切換純淨模式
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Right: Keyboard hints */}
+          <div className="hidden items-center gap-2 text-[11px] text-slate-500 lg:flex">
+            <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">Space</kbd>
+            <span>開始/暫停</span>
+            <span>·</span>
+            <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">M</kbd>
+            <span>鏡像</span>
+            <span>·</span>
+            <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">F</kbd>
+            <span>全螢幕</span>
+            <span>·</span>
+            <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">H</kbd>
+            <span>純淨</span>
+            <span>·</span>
+            <kbd className="rounded bg-white/5 px-1.5 py-0.5 text-slate-300">R</kbd>
+            <span>歸零</span>
+          </div>
+        </footer>
       )}
 
       {/* Pinch-to-zoom font size floating toast */}
       {pinchFontBadge !== null && (
-        <div className="pointer-events-none fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-black/80 px-5 py-3 text-center shadow-2xl ring-1 ring-cyan-400/40">
+        <div className="pointer-events-none fixed top-1/2 left-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-black/80 px-5 py-3 text-center shadow-2xl ring-1 ring-cyan-400/40">
           <div className="font-mono-num text-2xl font-bold text-cyan-300">
             {pinchFontBadge} px
           </div>

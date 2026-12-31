@@ -9,6 +9,10 @@ import type {
 } from '../types/remote';
 import type { SpeechStatus } from '../types/teleprompter';
 import {
+  decodeTrackingStateCode,
+  encodeTrackingStateCode,
+} from '../engine/trackingState';
+import {
   isTelemetryEnabled,
   measurePayloadBytes,
   recordTelemetry,
@@ -32,16 +36,33 @@ function roundScrollRatio(ratio: number): number {
   return Math.round(clamped * 10000) / 10000;
 }
 
-export function buildCursorTickMessage(tick: RemoteCursorTick): Extract<RemoteMessage, { kind: 'cursor-tick' }> {
-  return {
+const MAX_WIRE_CURSOR = 999999;
+const MAX_WIRE_SEC = 99999;
+
+export function buildCursorTickMessage(
+  tick: RemoteCursorTick
+): Extract<RemoteMessage, { kind: 'cursor-tick' }> {
+  const safeCursor = Number.isFinite(tick.cursor)
+    ? Math.min(MAX_WIRE_CURSOR, Math.max(0, Math.round(tick.cursor)))
+    : 0;
+  const safeSec = Number.isFinite(tick.sec)
+    ? Math.min(MAX_WIRE_SEC, Math.max(0, Math.round(tick.sec)))
+    : 0;
+  const resolvedTracking =
+    tick.trackingState ?? decodeTrackingStateCode(tick.s);
+  const msg: Extract<RemoteMessage, { kind: 'cursor-tick' }> = {
     kind: 'cursor-tick',
-    cursor: Math.max(0, Math.round(tick.cursor)),
+    cursor: safeCursor,
     ratio: roundScrollRatio(tick.ratio),
-    sec: Math.max(0, Math.round(tick.sec)),
+    sec: safeSec,
     aligned: Boolean(tick.aligned),
     running: Boolean(tick.running),
     mode: tick.mode,
   };
+  if (resolvedTracking !== undefined) {
+    msg.s = encodeTrackingStateCode(resolvedTracking);
+  }
+  return msg;
 }
 
 export function buildTranscriptTickMessage(
@@ -732,6 +753,7 @@ export class RemoteClientSession {
             this.sendCommand({ type: 'request-state' });
             return;
           }
+          const decodedTracking = decodeTrackingStateCode(msg.s);
           const merged: RemoteSyncState = {
             ...this.latestState,
             cursor: msg.cursor,
@@ -740,6 +762,9 @@ export class RemoteClientSession {
             isAligned: msg.aligned,
             isRunning: msg.running,
             mode: msg.mode,
+            ...(decodedTracking !== undefined
+              ? { trackingState: decodedTracking }
+              : {}),
           };
           this.latestState = merged;
           this.callbacks.onState(merged);

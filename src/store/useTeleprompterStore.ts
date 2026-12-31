@@ -7,6 +7,11 @@ import type {
   ScriptDocument,
 } from '../types/teleprompter';
 import { SAMPLE_SCRIPTS } from '../data/sampleScripts';
+import {
+  DEFAULT_FOLLOW_PRESET,
+  getFollowPresetSettingsPatch,
+  isFollowPreset,
+} from '../engine/followPresets';
 
 export function detectDeviceProfile(): DeviceProfileKey {
   if (typeof window === 'undefined') return 'desktop';
@@ -47,6 +52,7 @@ export function getDefaultSettingsForDevice(
     countdownSeconds: 3,
     speechEngine: 'browser',
     deepgramApiKey: '',
+    followPreset: DEFAULT_FOLLOW_PRESET,
   };
 }
 
@@ -149,7 +155,15 @@ export const useTeleprompterStore = create<TeleprompterState>()(
 
       updateSettings: (patch) => {
         set((state) => {
-          const nextSettings = { ...state.settings, ...patch };
+          const presetDefaults =
+            patch.followPreset !== undefined && isFollowPreset(patch.followPreset)
+              ? getFollowPresetSettingsPatch(patch.followPreset)
+              : undefined;
+          const nextSettings: PrompterSettings = {
+            ...state.settings,
+            ...(presetDefaults ?? {}),
+            ...patch,
+          };
           const profile = detectDeviceProfile();
           const hasLayoutChange =
             patch.fontSize !== undefined ||
@@ -226,6 +240,9 @@ export const useTeleprompterStore = create<TeleprompterState>()(
         const mergedSettings: PrompterSettings = {
           ...baseDefaults,
           ...persistedSettings,
+          followPreset: isFollowPreset(persistedSettings.followPreset)
+            ? persistedSettings.followPreset
+            : baseDefaults.followPreset,
           // Apply device-specific layout profile if persisted state predates deviceLayouts
           fontSize: persisted.deviceLayouts
             ? mergedLayouts[profile].fontSize

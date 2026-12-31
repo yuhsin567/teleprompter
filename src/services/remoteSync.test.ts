@@ -176,7 +176,7 @@ describe('remoteSync lightweight protocol v2 & v8 backward compatibility', () =>
     vi.unstubAllGlobals();
   });
 
-  it('keeps cursor-tick serialized UTF-8 payload strictly < 120 bytes even in worst-case values', () => {
+  it('keeps cursor-tick serialized UTF-8 payload strictly < 120 bytes even in worst-case values with trackingState', () => {
     const typical = buildCursorTickMessage({
       cursor: 1245,
       ratio: 0.5123456789,
@@ -184,19 +184,30 @@ describe('remoteSync lightweight protocol v2 & v8 backward compatibility', () =>
       aligned: true,
       running: true,
       mode: 'voice',
+      trackingState: 'tracking',
     });
     expect(typical.ratio).toBe(0.5123);
     expect(measurePayloadBytes(typical)).toBeLessThan(120);
 
-    const worstCase = buildCursorTickMessage({
-      cursor: 99999,
-      ratio: 0.99999999,
-      sec: 99999,
-      aligned: false,
-      running: false,
-      mode: 'manual',
-    });
-    expect(measurePayloadBytes(worstCase)).toBeLessThan(120);
+    for (const trackingState of [
+      'tracking',
+      'waiting',
+      'catching',
+      'reconnecting',
+    ] as const) {
+      // Worst-case 6-char decimal ratio (0.8888), 6-digit cursor (999999), 5-digit sec (99999),
+      // 5-char booleans (false), 6-char mode ("manual"), plus compact trackingState wire code
+      const worstCase = buildCursorTickMessage({
+        cursor: 999999,
+        ratio: 0.88884,
+        sec: 99999,
+        aligned: false,
+        running: false,
+        mode: 'manual',
+        trackingState,
+      });
+      expect(measurePayloadBytes(worstCase)).toBeLessThan(120);
+    }
   });
 
   it('negotiates v2 delta protocol with new clients, sends <120B cursor-ticks, merges state, and logs accurate telemetry bytes', async () => {
@@ -518,6 +529,102 @@ describe('remoteSync lightweight protocol v2 & v8 backward compatibility', () =>
 
     legacyPeer.destroy();
     v2Client.destroy();
+    host.destroy();
+  });
+
+  it('synchronizes followPreset & trackingState across v2 clients while keeping legacy v8 automatic downgrade intact', async () => {
+    let currentState = makeLongScriptState({
+      followPreset: 'standard',
+      trackingState: 'tracking',
+    });
+    const hostCommands: unknown[] = [];
+
+    const host = new RemoteHostSession(
+      {
+        onStatusChange: () => {},
+        onCommand: (cmd) => hostCommands.push(cmd),
+        getLatestState: () => currentState,
+      },
+      'M2SYNC'
+    );
+    await flushMicrotasks();
+
+    const mirrorStates: RemoteSyncState[] = [];
+    const mirrorClient = new RemoteClientSession(
+      'M2SYNC',
+      {
+        onStatusChange: () => {},
+        onState: (s) => mirrorStates.push(s),
+      },
+      { role: 'mirror' }
+    );
+    await flushMicrotasks();
+
+    // Legacy v8 peer (no hello)
+    const legacyPeer = new FakePeer('legacy-v8-m2');
+    await flushMicrotasks();
+    const legacyConn = legacyPeer.connect(roomCodeToPeerId('M2SYNC'));
+    const legacyMessages: RemoteMessage[] = [];
+    legacyConn.on('data', (raw) => legacyMessages.push(raw as RemoteMessage));
+    await flushMicrotasks();
+
+    expect(mirrorStates[0].followPreset).toBe('standard');
+    expect(mirrorStates[0].trackingState).toBe('tracking');
+
+    clearTelemetry();
+    legacyMessages.length = 0;
+
+    // 1. Remote controller updates followPreset via existing update-settings command
+    expect(
+      mirrorClient.sendCommand({
+        type: 'update-settings',
+        patch: { followPreset: 'gentle', scrollLeadLines: 1.25 },
+      })
+    ).toBe(true);
+    expect(hostCommands).toEqual([
+      {
+        type: 'update-settings',
+        patch: { followPreset: 'gentle', scrollLeadLines: 1.25 },
+      },
+    ]);
+
+    currentState = {
+      ...currentState,
+      followPreset: 'gentle',
+      scrollLeadLines: 1.25,
+    };
+    host.broadcastState(currentState);
+    expect(mirrorStates[mirrorStates.length - 1].followPreset).toBe('gentle');
+    expect(mirrorStates[mirrorStates.length - 1].scrollLeadLines).toBe(1.25);
+    expect(legacyMessages).toHaveLength(1);
+    expect(legacyMessages[0].kind).toBe('state');
+
+    // 2. Host transitions trackingState (tracking -> waiting -> catching -> reconnecting) via <120B cursor-tick
+    clearTelemetry();
+    for (const nextTracking of ['waiting', 'catching', 'reconnecting'] as const) {
+      currentState = { ...currentState, trackingState: nextTracking };
+      host.broadcastCursorTick({
+        cursor: 260,
+        ratio: 0.4321,
+        sec: 88,
+        aligned: nextTracking !== 'waiting',
+        running: true,
+        mode: 'voice',
+        trackingState: nextTracking,
+      });
+      expect(mirrorStates[mirrorStates.length - 1].trackingState).toBe(nextTracking);
+    }
+
+    const v2DeltaEvents = getTelemetryEvents().filter(
+      (e) => e.type === 'peer_broadcast' && (e.peerPayloadBytes ?? Infinity) < 120
+    );
+    expect(v2DeltaEvents).toHaveLength(3);
+    for (const evt of v2DeltaEvents) {
+      expect(evt.peerPayloadBytes!).toBeLessThan(120);
+    }
+
+    legacyPeer.destroy();
+    mirrorClient.destroy();
     host.destroy();
   });
 });

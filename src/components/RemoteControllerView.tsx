@@ -26,6 +26,11 @@ import {
   FileText,
 } from 'lucide-react';
 import { parseScript } from '../engine/tokenizer';
+import {
+  DEFAULT_FOLLOW_PRESET,
+  FOLLOW_PRESETS,
+  FOLLOW_PRESET_ORDER,
+} from '../engine/followPresets';
 import { normalizeRoomCode, RemoteClientSession } from '../services/remoteSync';
 import type {
   RemoteCommand,
@@ -506,6 +511,107 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
 
             {activeTab === 'controls' && (
               <div className="space-y-4">
+                {/* 3-Way Follow Preset Capsule + Lead Lines Fine-Tuning */}
+                <div className="space-y-3.5 rounded-2xl border border-white/10 bg-[#0d1017] p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-200">跟隨節奏</span>
+                    <div
+                      data-testid="remote-follow-preset-capsule"
+                      data-follow-preset={remoteState.followPreset ?? DEFAULT_FOLLOW_PRESET}
+                      role="group"
+                      aria-label="手機遙控跟隨節奏"
+                      className="inline-flex items-center gap-0.5 rounded-full border border-white/15 bg-black/50 p-0.5"
+                    >
+                      {FOLLOW_PRESET_ORDER.map((presetId) => {
+                        const cfg = FOLLOW_PRESETS[presetId];
+                        const active =
+                          (remoteState.followPreset ?? DEFAULT_FOLLOW_PRESET) === presetId;
+                        return (
+                          <button
+                            key={presetId}
+                            type="button"
+                            data-testid={`remote-follow-preset-${presetId}`}
+                            onClick={() =>
+                              send({
+                                type: 'update-settings',
+                                patch: { followPreset: presetId },
+                              })
+                            }
+                            className={`rounded-full px-3 py-1 text-xs font-semibold transition cursor-pointer ${
+                              active
+                                ? 'bg-cyan-400 text-slate-950'
+                                : 'text-slate-300 active:bg-white/10'
+                            }`}
+                          >
+                            {cfg.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="text-slate-300">前瞻行數 (lead)</span>
+                      <span className="font-mono-num text-cyan-300">
+                        {remoteState.scrollLeadLines === 0
+                          ? '關閉'
+                          : `${Number(remoteState.scrollLeadLines.toFixed(2))} 行`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          send({
+                            type: 'update-settings',
+                            patch: {
+                              scrollLeadLines: Math.max(
+                                0,
+                                Number((remoteState.scrollLeadLines - 0.25).toFixed(2))
+                              ),
+                            },
+                          })
+                        }
+                        className="rounded-xl bg-white/10 p-2 text-white active:bg-white/20 cursor-pointer"
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={2.5}
+                        step={0.25}
+                        value={remoteState.scrollLeadLines}
+                        onChange={(e) =>
+                          send({
+                            type: 'update-settings',
+                            patch: { scrollLeadLines: Number(e.target.value) },
+                          })
+                        }
+                        className="flex-1 accent-cyan-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          send({
+                            type: 'update-settings',
+                            patch: {
+                              scrollLeadLines: Math.min(
+                                2.5,
+                                Number((remoteState.scrollLeadLines + 0.25).toFixed(2))
+                              ),
+                            },
+                          })
+                        }
+                        className="rounded-xl bg-white/10 p-2 text-white active:bg-white/20 cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
                 {/* Font Size */}
                 <div className="rounded-2xl border border-white/10 bg-[#0d1017] p-4">
                   <div className="mb-2 flex items-center justify-between text-xs">

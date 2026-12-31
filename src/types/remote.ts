@@ -1,9 +1,12 @@
 import type {
+  FollowPreset,
   PrompterMode,
   PrompterSettings,
   PrompterTheme,
   SpeechStatus,
+  TrackingState,
 } from './teleprompter';
+import type { TrackingStateWireCode } from '../engine/trackingState';
 
 export interface RemoteSyncState {
   title: string;
@@ -30,6 +33,10 @@ export interface RemoteSyncState {
   liveTranscript: string;
   /** Optional voice alignment lock state (populated by protocol v2 delta ticks) */
   isAligned?: boolean;
+  /** Optional 3-preset follow profile (v8 backward-compatible optional field) */
+  followPreset?: FollowPreset;
+  /** Optional 4-state minimal eye-line tracking indicator state (v8 backward-compatible) */
+  trackingState?: TrackingState;
 }
 
 export interface RemoteCursorTick {
@@ -39,6 +46,20 @@ export interface RemoteCursorTick {
   aligned: boolean;
   running: boolean;
   mode: PrompterMode;
+  /** Optional 4-state tracking status (encoded to compact 1-byte `s` on the wire) */
+  trackingState?: TrackingState;
+  /** Optional compact wire code (`0..3` or `'t'|'w'|'c'|'r'`) */
+  s?: TrackingStateWireCode;
+}
+
+export interface RemoteCursorTickWire {
+  cursor: number;
+  ratio: number;
+  sec: number;
+  aligned: boolean;
+  running: boolean;
+  mode: PrompterMode;
+  s?: TrackingStateWireCode;
 }
 
 export interface RemoteTranscriptTick {
@@ -60,7 +81,7 @@ export type RemoteCommand =
 
 export type RemoteMessage =
   | { kind: 'state'; payload: RemoteSyncState }
-  | ({ kind: 'cursor-tick' } & RemoteCursorTick)
+  | ({ kind: 'cursor-tick' } & RemoteCursorTickWire)
   | ({ kind: 'transcript-tick' } & RemoteTranscriptTick)
   | {
       kind: 'hello';

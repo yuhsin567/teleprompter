@@ -7,6 +7,10 @@ import {
   X,
 } from 'lucide-react';
 import { useTeleprompterStore } from '../store/useTeleprompterStore';
+import {
+  FOLLOW_PRESETS,
+  FOLLOW_PRESET_ORDER,
+} from '../engine/followPresets';
 import type { AudioInputDevice } from '../services/audioMonitor';
 import type {
   AlignmentSensitivity,
@@ -75,6 +79,35 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
               語音跟隨與麥克風
             </h3>
+
+            <div>
+              <label className="mb-1.5 block text-xs text-slate-300">
+                跟隨節奏預設（可再於下方微調細項）
+              </label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {FOLLOW_PRESET_ORDER.map((presetId) => {
+                  const cfg = FOLLOW_PRESETS[presetId];
+                  const active = settings.followPreset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      onClick={() => updateSettings({ followPreset: presetId })}
+                      className={`rounded-lg px-2 py-2 text-center transition cursor-pointer ${
+                        active
+                          ? 'bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/50'
+                          : 'bg-white/5 text-slate-400 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{cfg.label}</div>
+                      <div className="text-[10px] opacity-75">
+                        前瞻 {cfg.scrollLeadLines} 行
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div>
               <label className="mb-1.5 block text-xs text-slate-300">語音辨識引擎</label>
@@ -296,14 +329,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <span className="font-mono-num text-cyan-300">
                   {settings.scrollLeadLines === 0
                     ? '關閉'
-                    : `超前 ${settings.scrollLeadLines.toFixed(1)} 行`}
+                    : `超前 ${Number(settings.scrollLeadLines.toFixed(2))} 行`}
                 </span>
               </div>
               <input
                 type="range"
                 min={0}
                 max={2.5}
-                step={0.5}
+                step={0.25}
                 value={settings.scrollLeadLines}
                 onChange={(e) =>
                   updateSettings({ scrollLeadLines: Number(e.target.value) })

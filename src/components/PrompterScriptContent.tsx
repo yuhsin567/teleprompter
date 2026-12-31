@@ -1,13 +1,16 @@
 import React, { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { Bookmark } from 'lucide-react';
 import type { ParsedParagraph, ParsedScript } from '../types/teleprompter';
+import {
+  buildScriptClauseIndex,
+  classifySegmentFocusTier,
+  computeReadingFocusRanges,
+  type FocusTier,
+  type ReadingFocusRanges,
+} from '../engine/readingFocus';
+import type { PrompterThemeStyle } from './PrompterStageChrome';
 
-export interface PrompterThemeStyle {
-  bg: string;
-  text: string;
-  readText: string;
-  activeBg: string;
-}
+export type { PrompterThemeStyle };
 
 interface ParagraphBounds {
   hasWords: boolean;
@@ -18,20 +21,57 @@ interface ParagraphBounds {
 interface PrompterParagraphProps {
   paragraph: ParsedParagraph;
   segmentTargetIndex: Map<string, number>;
-  localCursor: number;
+  localReadEnd: number;
+  localCurrentStart: number;
+  localCurrentEnd: number;
+  localNextStart: number;
+  localNextEnd: number;
+  exactCursor: number;
   dimReadText: boolean;
   theme: PrompterThemeStyle;
 }
 
+function resolveSegmentTier(
+  speakableStart: number,
+  speakableEnd: number,
+  ranges: ReadingFocusRanges
+): FocusTier {
+  if (ranges.readEnd < 0) return 'upcoming';
+  return classifySegmentFocusTier(speakableStart, speakableEnd, ranges);
+}
+
 const PrompterParagraph = React.memo<PrompterParagraphProps>(
-  ({ paragraph, segmentTargetIndex, localCursor, dimReadText, theme }) => {
+  ({
+    paragraph,
+    segmentTargetIndex,
+    localReadEnd,
+    localCurrentStart,
+    localCurrentEnd,
+    localNextStart,
+    localNextEnd,
+    exactCursor,
+    dimReadText,
+    theme,
+  }) => {
     if (paragraph.segments.length === 0) {
       return <div className="h-[0.65em]" />;
     }
 
+    const localRanges: ReadingFocusRanges = {
+      readStart: 0,
+      readEnd: localReadEnd,
+      currentStart: localCurrentStart,
+      currentEnd: localCurrentEnd,
+      nextStart: localNextStart,
+      nextEnd: localNextEnd,
+    };
+
+    const segs = paragraph.segments;
+    let lastSeenWordEnd = 0;
+
     return (
       <p className="mb-[0.6em] break-words">
-        {paragraph.segments.map((seg) => {
+        {segs.map((seg, sIdx) => {
           const targetToken = segmentTargetIndex.get(seg.id) ?? 0;
 
           if (seg.kind === 'chapter') {
@@ -62,11 +102,18 @@ const PrompterParagraph = React.memo<PrompterParagraphProps>(
           }
 
           if (seg.kind === 'space' || seg.kind === 'punct') {
+            const isReadPunct =
+              dimReadText &&
+              localReadEnd > 0 &&
+              lastSeenWordEnd > 0 &&
+              lastSeenWordEnd <= localReadEnd;
             return (
               <span
                 key={seg.id}
                 data-jump-token={targetToken}
-                className="cursor-pointer opacity-85"
+                className={`cursor-pointer transition-colors duration-200 ${
+                  isReadPunct ? theme.readText : 'opacity-85'
+                }`}
               >
                 {seg.text}
               </span>
@@ -75,18 +122,51 @@ const PrompterParagraph = React.memo<PrompterParagraphProps>(
 
           const start = seg.speakableStart ?? 0;
           const end = seg.speakableEnd ?? start + 1;
-          const isRead = end <= localCursor;
-          const isCurrent = start <= localCursor && localCursor < end;
-          const isNextFew = start > localCursor && start <= localCursor + 2;
+          lastSeenWordEnd = end;
+
+          const isExactCursor =
+            exactCursor >= 0 && start <= exactCursor && exactCursor < end;
+          const focusTier = resolveSegmentTier(start, end, localRanges);
 
           let segClass =
-            'cursor-pointer rounded-md transition-colors duration-200 hover:bg-white/10';
-          if (isCurrent) {
-            segClass += ` px-0.5 ${theme.activeBg}`;
-          } else if (isRead && dimReadText) {
-            segClass += ` ${theme.readText}`;
-          } else if (isNextFew) {
-            segClass += ' text-white';
+            'cursor-pointer transition-colors duration-180 hover:bg-white/10';
+
+          if (focusTier === 'current') {
+            const prevSeg = sIdx > 0 ? segs[sIdx - 1] : null;
+            const nextSeg = sIdx + 1 < segs.length ? segs[sIdx + 1] : null;
+            const prevIsCurrent =
+              prevSeg?.kind === 'word' &&
+              prevSeg.speakableStart !== undefined &&
+              resolveSegmentTier(
+                prevSeg.speakableStart,
+                prevSeg.speakableEnd ?? prevSeg.speakableStart + 1,
+                localRanges
+              ) === 'current';
+            const nextIsCurrent =
+              nextSeg?.kind === 'word' &&
+              nextSeg.speakableStart !== undefined &&
+              resolveSegmentTier(
+                nextSeg.speakableStart,
+                nextSeg.speakableEnd ?? nextSeg.speakableStart + 1,
+                localRanges
+              ) === 'current';
+
+            let pillShape = 'rounded-md border px-1';
+            if (prevIsCurrent && nextIsCurrent) {
+              pillShape = 'rounded-none border-y';
+            } else if (!prevIsCurrent && nextIsCurrent) {
+              pillShape = 'rounded-l-md border-y border-l pl-1';
+            } else if (prevIsCurrent && !nextIsCurrent) {
+              pillShape = 'rounded-r-md border-y border-r pr-1';
+            }
+
+            segClass += ` ${pillShape} ${theme.activeBg} ${theme.activeBorder}`;
+          } else if (focusTier === 'read' && dimReadText) {
+            segClass += ` rounded-md ${theme.readText}`;
+          } else if (focusTier === 'next') {
+            segClass += ` rounded-md ${theme.nextText}`;
+          } else {
+            segClass += ' rounded-md';
           }
 
           return (
@@ -94,7 +174,8 @@ const PrompterParagraph = React.memo<PrompterParagraphProps>(
               key={seg.id}
               data-seg-id={seg.id}
               data-token-index={start}
-              data-active={isCurrent ? 'true' : 'false'}
+              data-active={isExactCursor ? 'true' : 'false'}
+              data-focus-tier={focusTier}
               title="點擊從這裡繼續跟隨"
               className={segClass}
             >
@@ -141,6 +222,8 @@ export const PrompterScriptContent = React.memo<PrompterScriptContentProps>(
   }) => {
     const contentRef = useRef<HTMLDivElement>(null);
 
+    const clauseIndex = useMemo(() => buildScriptClauseIndex(parsed), [parsed]);
+
     // Precompute token bounds per paragraph so only the 1-2 active paragraphs re-render on cursor movement
     const paragraphBounds = useMemo<ParagraphBounds[]>(() => {
       return parsed.paragraphs.map((para) => {
@@ -160,6 +243,11 @@ export const PrompterScriptContent = React.memo<PrompterScriptContentProps>(
         return { hasWords: true, start: minStart, end: maxEnd };
       });
     }, [parsed]);
+
+    const focusRanges = useMemo(
+      () => computeReadingFocusRanges(parsed, cursor, clauseIndex),
+      [parsed, cursor, clauseIndex]
+    );
 
     // Populate segment ref map once per parsed script change (zero per-token inline ref churn)
     useLayoutEffect(() => {
@@ -220,14 +308,46 @@ export const PrompterScriptContent = React.memo<PrompterScriptContentProps>(
         >
           {parsed.paragraphs.map((para, idx) => {
             const bounds = paragraphBounds[idx];
-            let localCursor = -10;
+            let localReadEnd = -1;
+            let localCurrentStart = -1;
+            let localCurrentEnd = -1;
+            let localNextStart = -1;
+            let localNextEnd = -1;
+            let exactCursor = -1;
+
             if (bounds.hasWords) {
-              if (cursor >= bounds.end) {
-                localCursor = bounds.end;
-              } else if (cursor < bounds.start - 2) {
-                localCursor = -10;
-              } else {
-                localCursor = cursor;
+              if (focusRanges.readEnd >= bounds.end) {
+                // Entire paragraph already read -> constant primitive props prevent re-renders
+                localReadEnd = bounds.end;
+                localCurrentStart = bounds.end;
+                localCurrentEnd = bounds.end;
+                localNextStart = bounds.end;
+                localNextEnd = bounds.end;
+              } else if (focusRanges.nextEnd > bounds.start) {
+                // Active paragraph intersecting current phrase or next pre-read clause
+                localReadEnd = Math.max(
+                  bounds.start,
+                  Math.min(bounds.end, focusRanges.readEnd)
+                );
+                localCurrentStart = Math.max(
+                  bounds.start,
+                  Math.min(bounds.end, focusRanges.currentStart)
+                );
+                localCurrentEnd = Math.max(
+                  localCurrentStart,
+                  Math.min(bounds.end, focusRanges.currentEnd)
+                );
+                localNextStart = Math.max(
+                  localCurrentEnd,
+                  Math.min(bounds.end, focusRanges.nextStart)
+                );
+                localNextEnd = Math.max(
+                  localNextStart,
+                  Math.min(bounds.end, focusRanges.nextEnd)
+                );
+                if (cursor >= bounds.start && cursor < bounds.end) {
+                  exactCursor = cursor;
+                }
               }
             }
 
@@ -236,7 +356,12 @@ export const PrompterScriptContent = React.memo<PrompterScriptContentProps>(
                 key={para.index}
                 paragraph={para}
                 segmentTargetIndex={segmentTargetIndex}
-                localCursor={localCursor}
+                localReadEnd={localReadEnd}
+                localCurrentStart={localCurrentStart}
+                localCurrentEnd={localCurrentEnd}
+                localNextStart={localNextStart}
+                localNextEnd={localNextEnd}
+                exactCursor={exactCursor}
                 dimReadText={dimReadText}
                 theme={theme}
               />

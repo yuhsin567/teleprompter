@@ -4,6 +4,10 @@ export type SpeechLanguage = 'zh-TW' | 'zh-CN' | 'en-US';
 
 export type AlignmentSensitivity = 'strict' | 'balanced' | 'relaxed';
 
+export type FollowPreset = 'gentle' | 'standard' | 'responsive';
+
+export type TrackingState = 'tracking' | 'waiting' | 'catching' | 'reconnecting';
+
 export type PrompterTheme = 'obsidian' | 'pure-black' | 'contrast-yellow';
 
 export type SpeechEngine = 'browser' | 'deepgram';
@@ -45,6 +49,7 @@ export interface PrompterSettings {
   countdownSeconds: number; // 0, 3, or 5 seconds before starting
   speechEngine: SpeechEngine;
   deepgramApiKey: string;
+  followPreset: FollowPreset;
 }
 
 export interface SpeakableToken {

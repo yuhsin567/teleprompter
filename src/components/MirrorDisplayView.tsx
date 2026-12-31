@@ -1,9 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Bookmark,
-  ChevronRight,
-  Eye,
   EyeOff,
   FlipHorizontal2,
   FlipVertical2,
@@ -12,8 +9,11 @@ import {
   Smartphone,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { parseScript } from '../engine/tokenizer';
+import { getFollowPresetDampingConfig } from '../engine/followPresets';
+import { deriveTrackingState } from '../engine/trackingState';
 import {
   buildLineLayoutCache,
   createEmptyLineLayoutCache,
@@ -37,6 +37,13 @@ import {
   recordTelemetry,
 } from '../utils/telemetry';
 import type { RemoteConnectionStatus, RemoteSyncState } from '../types/remote';
+import type { TrackingState } from '../types/teleprompter';
+import {
+  EyeLineReadingBand,
+  PROMPTER_THEME_STYLES,
+  isStageBlankMarginTarget,
+} from './PrompterStageChrome';
+import { PrompterScriptContent } from './PrompterScriptContent';
 
 interface MirrorDisplayViewProps {
   initialRoomCode: string;
@@ -44,31 +51,10 @@ interface MirrorDisplayViewProps {
   onExit: () => void;
 }
 
-const THEME_STYLES = {
-  obsidian: {
-    bg: 'bg-[#080a0f]',
-    text: 'text-slate-100',
-    readText: 'text-slate-500/45',
-    activeBg: 'bg-cyan-400/20 text-cyan-200 ring-1 ring-cyan-400/40',
-  },
-  'pure-black': {
-    bg: 'bg-black',
-    text: 'text-[#f3f4f6]',
-    readText: 'text-neutral-600/50',
-    activeBg: 'bg-emerald-400/20 text-emerald-200 ring-1 ring-emerald-400/40',
-  },
-  'contrast-yellow': {
-    bg: 'bg-black',
-    text: 'text-amber-300',
-    readText: 'text-amber-900/60',
-    activeBg: 'bg-amber-300/25 text-white ring-1 ring-amber-300/60',
-  },
-} as const;
-
 /**
  * Full-screen synchronized secondary teleprompter display for multi-iPad / multi-camera shoots.
- * Mirrors script text, voice cursor, auto-scroll progress, theme, and typography from the Host
- * at 60fps while allowing independent local mirror flips per camera rig.
+ * Mirrors script text, 3-tier word/phrase focus, 4-state status dot, preset damping, theme, and
+ * typography from the Host at 60fps while allowing independent local mirror flips per camera rig.
  */
 export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   initialRoomCode,
@@ -103,6 +89,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
     t_cursor: number;
     cursor: number;
   } | null>(null);
+  const lastEdgeToggleTsRef = useRef(0);
 
   // Keep secondary iPad screen awake during shoots
   useEffect(() => {
@@ -179,6 +166,20 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   const parsedRef = useRef(parsed);
   parsedRef.current = parsed;
 
+  const segmentTargetIndex = useMemo(() => {
+    const map = new Map<string, number>();
+    const allSegs = parsed.paragraphs.flatMap((p) => p.segments);
+    let nextSpeakable = Math.max(0, parsed.speakableCount - 1);
+    for (let i = allSegs.length - 1; i >= 0; i--) {
+      const seg = allSegs[i];
+      if (seg.kind === 'word' && seg.speakableStart !== undefined) {
+        nextSpeakable = seg.speakableStart;
+      }
+      map.set(seg.id, nextSpeakable);
+    }
+    return map;
+  }, [parsed]);
+
   const isConnected = status === 'connected' && synced !== null;
   const mirrorH = localMirrorH !== null ? localMirrorH : (synced?.mirrorHorizontal ?? false);
   const mirrorV = localMirrorV !== null ? localMirrorV : (synced?.mirrorVertical ?? false);
@@ -218,7 +219,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
   useEffect(() => {
     resetMonotonicFloor(scrollStateRef.current, 0);
     allowBackwardScrollRef.current = true;
-  }, [synced?.scrollLeadLines]);
+  }, [synced?.scrollLeadLines, synced?.followPreset]);
 
   useEffect(() => {
     if (!isConnected) return;
@@ -325,6 +326,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
             maxScrollTop: maxScroll,
             dt,
             lineHeightPx: linePx,
+            config: getFollowPresetDampingConfig(state.followPreset),
             monotonicGuard: {
               enabled: state.mode === 'voice',
               allowBackward,
@@ -361,7 +363,31 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [parsed.speakableTokens]);
 
-  const theme = THEME_STYLES[synced?.theme ?? 'obsidian'];
+  const handleMirrorJumpToToken = useCallback((tokenIndex: number) => {
+    clientRef.current?.sendCommand({
+      type: 'jump-token',
+      tokenIndex,
+    });
+  }, []);
+
+  const handleStageDoubleClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isStageBlankMarginTarget(e.target)) return;
+    const now = performance.now();
+    if (now - lastEdgeToggleTsRef.current < 350) return;
+    lastEdgeToggleTsRef.current = now;
+    setCleanMode((v) => !v);
+  }, []);
+
+  const themeKey = synced?.theme ?? 'obsidian';
+  const theme = PROMPTER_THEME_STYLES[themeKey];
+
+  const effectiveTrackingState: TrackingState =
+    synced?.trackingState ??
+    deriveTrackingState({
+      mode: synced?.mode ?? 'voice',
+      isRunning: synced?.isRunning ?? false,
+      speechStatus: synced?.speechStatus ?? 'idle',
+    });
 
   const mirrorTransform = [
     mirrorH ? 'scaleX(-1)' : '',
@@ -412,7 +438,7 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
                 <WifiOff className="h-3.5 w-3.5 text-amber-400" />
               )}
               <span
-                className={`truncate max-w-44 sm:max-w-xs ${
+                className={`max-w-44 truncate sm:max-w-xs ${
                   status === 'connected' ? 'text-emerald-300' : 'text-slate-400'
                 }`}
               >
@@ -485,16 +511,18 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
         </header>
       )}
 
-      {/* Floating restore button in clean mode */}
+      {/* Touch-friendly 44x44pt restore capsule in clean mode (outside mirrorTransform, no hover dependency) */}
       {cleanMode && (
-        <div className="fixed right-3 top-[calc(var(--pwa-safe-top)+0.75rem)] z-40 opacity-35 transition hover:opacity-100">
+        <div className="fixed top-[calc(var(--pwa-safe-top)+0.65rem)] right-3 z-40">
           <button
             type="button"
+            data-testid="clean-mode-exit-btn"
             onClick={() => setCleanMode(false)}
-            className="flex items-center gap-1 rounded-full bg-black/75 px-3 py-2 text-xs font-medium text-slate-200 ring-1 ring-white/20 cursor-pointer"
+            title="退出純淨模式"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-white/25 bg-slate-900/80 px-3.5 text-xs font-bold text-slate-50 shadow-[0_4px_14px_rgba(0,0,0,0.45)] backdrop-blur-md transition active:scale-95 cursor-pointer"
           >
-            <Eye className="h-4 w-4 text-cyan-300" />
-            顯示頂列
+            <X className="h-4 w-4 text-cyan-300" />
+            <span>退出</span>
           </button>
         </div>
       )}
@@ -541,21 +569,18 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
         </div>
       ) : (
         /* Synchronized Full-Screen Prompter Stage */
-        <div className="relative flex-1 overflow-hidden">
-          {synced.showReadingGuide && (
-            <div
-              className="pointer-events-none absolute inset-x-0 z-10 flex items-center"
-              style={{ top: `${synced.guideLinePosition}%`, transform: 'translateY(-50%)' }}
-            >
-              <div className="flex items-center pl-2 text-cyan-400/80">
-                <ChevronRight className="h-7 w-7" strokeWidth={2.5} />
-              </div>
-              <div className="h-px flex-1 bg-gradient-to-r from-cyan-400/40 via-cyan-400/12 to-cyan-400/40" />
-              <div className="flex items-center pr-2 text-cyan-400/80 rotate-180">
-                <ChevronRight className="h-7 w-7" strokeWidth={2.5} />
-              </div>
-            </div>
-          )}
+        <div
+          onDoubleClick={handleStageDoubleClick}
+          className="relative flex-1 overflow-hidden"
+        >
+          {/* Eye-line soft reading band + 4-state pure dot (OUTSIDE mirrorTransform!) */}
+          <EyeLineReadingBand
+            guideLinePosition={synced.guideLinePosition}
+            lineHeightPx={synced.fontSize * synced.lineHeight}
+            showReadingGuide={synced.showReadingGuide}
+            trackingState={effectiveTrackingState}
+            themeKey={themeKey}
+          />
 
           <div
             ref={scrollRef}
@@ -563,103 +588,20 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
             data-cursor={synced.cursor}
             className="prompter-scroll-hide relative h-full w-full touch-pan-y overflow-y-auto"
           >
-            <div
-              className="mx-auto transition-[max-width] duration-200"
-              style={{
-                maxWidth: `${synced.contentWidth}%`,
-                paddingTop: `${synced.guideLinePosition}vh`,
-                paddingBottom: '68vh',
-                paddingLeft: '1.5rem',
-                paddingRight: '1.5rem',
-                transform: mirrorTransform || undefined,
-              }}
-            >
-              <div
-                className={`font-medium tracking-wide ${theme.text}`}
-                style={{
-                  fontSize: `${synced.fontSize}px`,
-                  lineHeight: synced.lineHeight,
-                }}
-              >
-                {parsed.paragraphs.map((para) => {
-                  if (para.segments.length === 0) {
-                    return <div key={para.index} className="h-[0.65em]" />;
-                  }
-
-                  return (
-                    <p key={para.index} className="mb-[0.6em] break-words">
-                      {para.segments.map((seg) => {
-                        if (seg.kind === 'chapter') {
-                          return (
-                            <span
-                              key={seg.id}
-                              className="my-2 inline-flex items-center gap-2 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1 align-middle text-[0.55em] font-bold tracking-normal text-cyan-300"
-                            >
-                              <Bookmark className="h-[0.95em] w-[0.95em]" />
-                              {seg.text}
-                            </span>
-                          );
-                        }
-                        if (seg.kind === 'cue') {
-                          return (
-                            <span
-                              key={seg.id}
-                              className="mx-1.5 inline-block rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 py-0.5 align-middle text-[0.58em] font-semibold leading-snug text-amber-300"
-                            >
-                              {seg.text}
-                            </span>
-                          );
-                        }
-                        if (seg.kind === 'space' || seg.kind === 'punct') {
-                          return (
-                            <span key={seg.id} className="opacity-85">
-                              {seg.text}
-                            </span>
-                          );
-                        }
-
-                        const start = seg.speakableStart ?? 0;
-                        const end = seg.speakableEnd ?? start + 1;
-                        const isRead = end <= synced.cursor;
-                        const isCurrent = start <= synced.cursor && synced.cursor < end;
-                        const isNextFew = start > synced.cursor && start <= synced.cursor + 2;
-
-                        let segClass =
-                          'cursor-pointer rounded-md transition-colors duration-200 hover:bg-white/10';
-                        if (isCurrent) {
-                          segClass += ` px-0.5 ${theme.activeBg}`;
-                        } else if (isRead && synced.dimReadText) {
-                          segClass += ` ${theme.readText}`;
-                        } else if (isNextFew) {
-                          segClass += ' text-white';
-                        }
-
-                        return (
-                          <span
-                            key={seg.id}
-                            ref={(node) => {
-                              if (node) segRefs.current.set(seg.id, node);
-                              else segRefs.current.delete(seg.id);
-                            }}
-                            data-token-index={start}
-                            data-active={isCurrent ? 'true' : 'false'}
-                            onClick={() =>
-                              clientRef.current?.sendCommand({
-                                type: 'jump-token',
-                                tokenIndex: start,
-                              })
-                            }
-                            className={segClass}
-                          >
-                            {seg.text}
-                          </span>
-                        );
-                      })}
-                    </p>
-                  );
-                })}
-              </div>
-            </div>
+            <PrompterScriptContent
+              parsed={parsed}
+              segmentTargetIndex={segmentTargetIndex}
+              cursor={synced.cursor}
+              dimReadText={synced.dimReadText}
+              theme={theme}
+              fontSize={synced.fontSize}
+              lineHeight={synced.lineHeight}
+              contentWidth={synced.contentWidth}
+              guideLinePosition={synced.guideLinePosition}
+              mirrorTransform={mirrorTransform}
+              segRefs={segRefs}
+              onJumpToToken={handleMirrorJumpToToken}
+            />
           </div>
         </div>
       )}
