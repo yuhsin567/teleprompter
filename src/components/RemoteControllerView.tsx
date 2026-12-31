@@ -47,6 +47,9 @@ interface RemoteControllerViewProps {
 
 type RemoteTab = 'script' | 'controls' | 'edit';
 
+export const REMOTE_AUTO_SPEED_BUTTON_CLASS =
+  'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white active:bg-white/20 cursor-pointer';
+
 function formatClock(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
   const secs = Math.floor(totalSeconds % 60);
@@ -670,20 +673,54 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
                       {remoteState.autoScrollSpeed} px/s
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    min={15}
-                    max={220}
-                    step={5}
-                    value={remoteState.autoScrollSpeed}
-                    onChange={(e) =>
-                      send({
-                        type: 'update-settings',
-                        patch: { autoScrollSpeed: Number(e.target.value) },
-                      })
-                    }
-                    className="w-full accent-cyan-400"
-                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="remote-auto-speed-dec"
+                      onClick={() =>
+                        send({
+                          type: 'update-settings',
+                          patch: {
+                            autoScrollSpeed: Math.max(15, remoteState.autoScrollSpeed - 5),
+                          },
+                        })
+                      }
+                      aria-label="減慢捲動速度"
+                      className={REMOTE_AUTO_SPEED_BUTTON_CLASS}
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <input
+                      type="range"
+                      min={15}
+                      max={220}
+                      step={5}
+                      value={remoteState.autoScrollSpeed}
+                      onChange={(e) =>
+                        send({
+                          type: 'update-settings',
+                          patch: { autoScrollSpeed: Number(e.target.value) },
+                        })
+                      }
+                      className="flex-1 accent-cyan-400"
+                    />
+                    <button
+                      type="button"
+                      data-testid="remote-auto-speed-inc"
+                      onClick={() =>
+                        send({
+                          type: 'update-settings',
+                          patch: {
+                            autoScrollSpeed: Math.min(220, remoteState.autoScrollSpeed + 5),
+                          },
+                        })
+                      }
+                      aria-label="加快捲動速度"
+                      className={REMOTE_AUTO_SPEED_BUTTON_CLASS}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Content Width & Guide Line */}
@@ -833,7 +870,7 @@ export const RemoteControllerView: React.FC<RemoteControllerViewProps> = ({
           </div>
 
           {/* Bottom Tab Navigation */}
-          <nav className="grid grid-cols-3 border-t border-white/10 bg-[#0e121a] pb-[env(safe-area-inset-bottom)]">
+          <nav className="grid grid-cols-3 border-t border-white/10 bg-[#0e121a] pb-[var(--pwa-safe-bottom)]">
             {(
               [
                 { id: 'script', label: '同步與跳句', icon: FileText },

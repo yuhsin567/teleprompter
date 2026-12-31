@@ -40,7 +40,7 @@ import type { RemoteConnectionStatus, RemoteSyncState } from '../types/remote';
 import type { TrackingState } from '../types/teleprompter';
 import {
   EyeLineReadingBand,
-  PROMPTER_THEME_STYLES,
+  getPrompterThemeStyle,
   isStageBlankMarginTarget,
 } from './PrompterStageChrome';
 import { PrompterScriptContent } from './PrompterScriptContent';
@@ -90,6 +90,10 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
     cursor: number;
   } | null>(null);
   const lastEdgeToggleTsRef = useRef(0);
+  const touchStartXRef = useRef<number | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const touchMovedRef = useRef(false);
+  const lastBlankTapRef = useRef<{ ts: number; x: number; y: number } | null>(null);
 
   // Keep secondary iPad screen awake during shoots
   useEffect(() => {
@@ -378,8 +382,69 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
     setCleanMode((v) => !v);
   }, []);
 
+  const handleStageTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 1) {
+      touchStartXRef.current = e.touches[0].clientX;
+      touchStartYRef.current = e.touches[0].clientY;
+      touchMovedRef.current = false;
+    } else {
+      touchStartXRef.current = null;
+      touchStartYRef.current = null;
+      touchMovedRef.current = true;
+      lastBlankTapRef.current = null;
+    }
+  }, []);
+
+  const handleStageTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      touchMovedRef.current = true;
+      return;
+    }
+    if (touchStartXRef.current !== null && touchStartYRef.current !== null) {
+      const dx = e.touches[0].clientX - touchStartXRef.current;
+      const dy = e.touches[0].clientY - touchStartYRef.current;
+      if (Math.hypot(dx, dy) > 10) {
+        touchMovedRef.current = true;
+      }
+    }
+  }, []);
+
+  const handleStageTouchEnd = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 0) return;
+    const hadMoved = touchMovedRef.current;
+    const tapX = touchStartXRef.current;
+    const tapY = touchStartYRef.current;
+    touchStartXRef.current = null;
+    touchStartYRef.current = null;
+    touchMovedRef.current = false;
+
+    if (hadMoved) {
+      lastBlankTapRef.current = null;
+      return;
+    }
+
+    if (tapX !== null && tapY !== null && isStageBlankMarginTarget(e.target)) {
+      const now = performance.now();
+      const prev = lastBlankTapRef.current;
+      if (
+        prev &&
+        now - prev.ts <= 320 &&
+        Math.hypot(tapX - prev.x, tapY - prev.y) <= 28 &&
+        now - lastEdgeToggleTsRef.current >= 350
+      ) {
+        lastEdgeToggleTsRef.current = now;
+        lastBlankTapRef.current = null;
+        setCleanMode((v) => !v);
+      } else {
+        lastBlankTapRef.current = { ts: now, x: tapX, y: tapY };
+      }
+    } else {
+      lastBlankTapRef.current = null;
+    }
+  }, []);
+
   const themeKey = synced?.theme ?? 'obsidian';
-  const theme = PROMPTER_THEME_STYLES[themeKey];
+  const theme = getPrompterThemeStyle(themeKey);
 
   const effectiveTrackingState: TrackingState =
     synced?.trackingState ??
@@ -584,6 +649,10 @@ export const MirrorDisplayView: React.FC<MirrorDisplayViewProps> = ({
 
           <div
             ref={scrollRef}
+            onTouchStart={handleStageTouchStart}
+            onTouchMove={handleStageTouchMove}
+            onTouchEnd={handleStageTouchEnd}
+            onTouchCancel={handleStageTouchEnd}
             data-testid="mirror-scroll-container"
             data-cursor={synced.cursor}
             className="prompter-scroll-hide relative h-full w-full touch-pan-y overflow-y-auto"
